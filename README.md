@@ -6,9 +6,10 @@
 
 يتضمن المشروع ملف سير عمل جاهز في `.github/workflows/build.yml` يعمل تلقائيًا عند كل `push` أو يدويًا عبر `workflow_dispatch` ويستخدم Gradle 9.3.1 مباشرةً دون الاعتماد على `gradlew` أو `gradle-wrapper.jar`.
 
-### 1. إضافة المتغيرات السرية في GitHub (اختياري لتفعيل البث والتنزيل)
+### 1. إضافة المتغيرات السرية في GitHub
 من إعدادات المستودع في GitHub: **Settings → Secrets and variables → Actions → New repository secret**، أضف:
 
+- `GOOGLE_SERVICES_JSON`: محتوى ملف `app/google-services.json` الكامل من مشروع Firebase الخاص بك (ضروري لتسجيل الدخول عبر Google والاتصال بـ Firestore في الـ APK المبني على GitHub؛ وعند عدم إضافته ينجح البناء بملف مؤقت تجريبي)
 - `BOT_TOKEN`: توكن بوت تيليجرام من `@BotFather`
 - `PRIMARY_ADMIN`: رقم معرّف المشرف في تيليجرام (اختياري)
 - `TELEGRAM_BOT_USERNAME`: اسم مستخدم البوت بدون `@` لرابط "تعديل في البوت" (اختياري)
