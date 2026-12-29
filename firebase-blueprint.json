@@ -1,0 +1,133 @@
+{
+  "entities": {
+    "BotData": {
+      "title": "BotData",
+      "description": "Hierarchical Telegram bot menu tree, posts, and row grid layouts stored by the bot in Firestore.",
+      "type": "object",
+      "properties": {
+        "bot_state": {
+          "type": "string",
+          "enum": ["active", "stopped"],
+          "description": "Operational state of the Telegram bot."
+        },
+        "main_posts": {
+          "type": "array",
+          "description": "Sequential root-level posts displayed on the Home screen."
+        },
+        "buttons": {
+          "type": "array",
+          "description": "Recursive tree of menu buttons with nested sub_buttons, posts, and hidden flag."
+        },
+        "buttons_layout": {
+          "type": "object",
+          "description": "Admin grid row sizes keyed by path string such as [] or [0]."
+        },
+        "buttons_layout_user": {
+          "type": "object",
+          "description": "End-user visible grid row sizes keyed by path string."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp written via FieldValue.serverTimestamp() when modified from the app."
+        }
+      },
+      "required": ["bot_state", "main_posts", "buttons", "buttons_layout", "buttons_layout_user"]
+    },
+    "MediaStat": {
+      "title": "MediaStat",
+      "description": "Per-file play and download counter tracked for Telegram media items.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "description": "Original Telegram file_id."
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title or filename of the media post."
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["audio", "voice", "video", "document", "photo", "animation", "sticker"],
+          "description": "Telegram post media type."
+        },
+        "playCount": {
+          "type": "integer",
+          "description": "Total stream playback count."
+        },
+        "downloadCount": {
+          "type": "integer",
+          "description": "Total file download count."
+        },
+        "lastPlayedBy": {
+          "type": "string",
+          "description": "UID of the last authenticated user who triggered a play or download."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["fileId", "title", "mediaType", "playCount", "downloadCount", "lastPlayedBy", "createdAt", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile with optional verified Telegram identity metadata.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name."
+        },
+        "telegramId": {
+          "type": "string",
+          "description": "Optional verified Telegram numeric ID."
+        },
+        "telegramUsername": {
+          "type": "string",
+          "description": "Optional Telegram username."
+        },
+        "telegramVerified": {
+          "type": "boolean",
+          "description": "Whether the Telegram login payload passed HMAC-SHA256 verification."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "displayName", "telegramVerified", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/bot/{docId}": {
+      "schema": { "$ref": "#/entities/BotData" },
+      "description": "Singleton bot menu document at /bot/data."
+    },
+    "/media_stats/{statId}": {
+      "schema": { "$ref": "#/entities/MediaStat" },
+      "description": "Media playback and download counters keyed by SHA-256 hash of Telegram file_id."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated user profiles."
+    }
+  }
+}

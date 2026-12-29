@@ -1,0 +1,6 @@
+{
+  "name": "Telegram Menu Hub",
+  "description": "Android client for browsing hierarchical Telegram bot menus stored in Firestore and streaming or downloading Telegram media.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

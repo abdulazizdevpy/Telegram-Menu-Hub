@@ -1,0 +1,174 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Bootstrapped admin check (pure token check — safe inside allow list without DB lookups)
+    function isBootstrappedAdmin() {
+      return isSignedIn() &&
+             request.auth.token.email == 'abdulazizdevpy@gmail.com' &&
+             request.auth.token.email_verified == true;
+    }
+
+    // Admin check for single-document operations (bootstrapped email OR trusted admins collection)
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+             (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // Validation helper: BotData (/bot/data)
+    function isValidBotData(data) {
+      return data.bot_state is string &&
+             data.bot_state in ['active', 'stopped'] &&
+             data.main_posts is list &&
+             data.main_posts.size() <= 200 &&
+             data.buttons is list &&
+             data.buttons.size() <= 100 &&
+             data.buttons_layout is map &&
+             data.buttons_layout_user is map &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    // Validation helper: MediaStat (/media_stats/{statId})
+    function isValidMediaStat(data) {
+      return data.fileId is string &&
+             data.fileId.size() >= 1 && data.fileId.size() <= 300 &&
+             data.title is string &&
+             data.title.size() <= 200 &&
+             data.mediaType is string &&
+             data.mediaType in ['audio', 'voice', 'video', 'document', 'photo', 'animation', 'sticker'] &&
+             data.playCount is int &&
+             data.playCount >= 0 &&
+             data.downloadCount is int &&
+             data.downloadCount >= 0 &&
+             data.lastPlayedBy is string &&
+             data.lastPlayedBy.size() >= 1 && data.lastPlayedBy.size() <= 128 &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    // Validation helper: UserProfile (/users/{userId})
+    function isValidUserProfile(data) {
+      return data.userId is string &&
+             data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.displayName is string &&
+             data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+             data.telegramVerified is bool &&
+             (!('telegramId' in data) || (data.telegramId is string && data.telegramId.size() <= 32)) &&
+             (!('telegramUsername' in data) || (data.telegramUsername is string && data.telegramUsername.size() <= 64)) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    // Singleton bot menu document: /bot/data
+    match /bot/{docId} {
+      allow get: if isSignedIn() && docId == 'data';
+      allow list: if false;
+
+      allow create: if isAdmin() &&
+                       docId == 'data' &&
+                       incoming().keys().hasAll(['bot_state', 'main_posts', 'buttons', 'buttons_layout', 'buttons_layout_user']) &&
+                       incoming().keys().hasOnly(['bot_state', 'main_posts', 'buttons', 'buttons_layout', 'buttons_layout_user', 'updatedAt']) &&
+                       isValidBotData(incoming());
+
+      allow update: if isAdmin() &&
+                       docId == 'data' &&
+                       isValidBotData(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['bot_state', 'main_posts', 'buttons', 'buttons_layout', 'buttons_layout_user', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // Per-file play/download counters: /media_stats/{statId}
+    match /media_stats/{statId} {
+      allow get: if isSignedIn() && isValidId(statId);
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(statId) &&
+                       incoming().keys().hasAll(['fileId', 'title', 'mediaType', 'playCount', 'downloadCount', 'lastPlayedBy', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['fileId', 'title', 'mediaType', 'playCount', 'downloadCount', 'lastPlayedBy', 'createdAt', 'updatedAt']) &&
+                       isValidMediaStat(incoming()) &&
+                       incoming().lastPlayedBy == request.auth.uid &&
+                       ((incoming().playCount == 1 && incoming().downloadCount == 0) ||
+                        (incoming().playCount == 0 && incoming().downloadCount == 1));
+
+      allow update: if isSignedIn() &&
+                       isValidId(statId) &&
+                       isValidMediaStat(incoming()) &&
+                       incoming().fileId == existing().fileId &&
+                       incoming().mediaType == existing().mediaType &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().lastPlayedBy == request.auth.uid && (
+                         // Action: Increment play counter by 1
+                         (incoming().playCount == existing().playCount + 1 &&
+                          incoming().downloadCount == existing().downloadCount &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['playCount', 'lastPlayedBy', 'updatedAt', 'title'])) ||
+                         // Action: Increment download counter by 1
+                         (incoming().downloadCount == existing().downloadCount + 1 &&
+                          incoming().playCount == existing().playCount &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['downloadCount', 'lastPlayedBy', 'updatedAt', 'title'])) ||
+                         // Admin override
+                         (isAdmin() &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['playCount', 'downloadCount', 'lastPlayedBy', 'updatedAt', 'title']))
+                       );
+
+      allow delete: if isAdmin() && isValidId(statId);
+    }
+
+    // Owner-isolated user profiles: /users/{userId}
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'telegramVerified', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'telegramId', 'telegramUsername', 'telegramVerified', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'telegramId', 'telegramUsername', 'telegramVerified', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // Trusted admins registry (read-only for self-check; never client-writable)
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+  }
+}

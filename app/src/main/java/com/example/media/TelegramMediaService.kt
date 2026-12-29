@@ -1,0 +1,432 @@
+package com.example.media
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import com.example.BuildConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedDeque
+import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+sealed class MediaResolutionResult {
+    data class Ready(
+        val streamUrl: String,
+        val filePath: String,
+        val contentLength: Long?,
+        val supportsRange: Boolean
+    ) : MediaResolutionResult()
+
+    data object MissingToken : MediaResolutionResult()
+    data object RateLimited : MediaResolutionResult()
+    data object Gone410 : MediaResolutionResult()
+    data class Error(val message: String) : MediaResolutionResult()
+}
+
+sealed class DownloadResult {
+    data class Success(val displayName: String, val savedUri: Uri?) : DownloadResult()
+    data object MissingToken : DownloadResult()
+    data object Gone410 : DownloadResult()
+    data class Error(val message: String) : DownloadResult()
+}
+
+/**
+ * Cloud media resolution, Range-streaming client, and direct streaming downloader for Telegram CDN.
+ *
+ * How Telegram cloud streaming works without downloading full files up front:
+ * 1. Calls Telegram Bot API `getFile(file_id)` to retrieve the temporary `file_path`.
+ * 2. Caches `file_id -> file_path` in memory for 50 minutes (Telegram expires `file_path` after 60 min).
+ * 3. Validates availability with a lightweight HTTP HEAD request. If Telegram responds 404,
+ *    the cache entry is invalidated and `getFile` is retried once; a second 404 surfaces HTTP 410 Gone.
+ * 4. Passes the direct CDN URL (`https://api.telegram.org/file/bot<BOT_TOKEN>/<file_path>`)
+ *    into Media3 ExoPlayer's `OkHttpDataSource`, which issues HTTP `Range: bytes=...` requests
+ *    (HTTP 206 Partial Content) so audio/video playback starts immediately and seeking jumps cleanly.
+ * 5. Never logs `BOT_TOKEN` or token-bearing URLs.
+ */
+class TelegramMediaService(
+    private val botTokenProvider: () -> String = { BuildConfig.BOT_TOKEN },
+    private val botUsernameProvider: () -> String = { BuildConfig.TELEGRAM_BOT_USERNAME },
+    private val primaryAdminProvider: () -> String = { BuildConfig.PRIMARY_ADMIN }
+) {
+    private data class CachedFilePath(
+        val filePath: String,
+        val fileSize: Long?,
+        val expiresAtMillis: Long
+    )
+
+    // Dedicated OkHttpClient with zero URL/header logging so BOT_TOKEN is never printed to logcat.
+    val streamingOkHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    // 50-minute TTL cache (Telegram CDN file_path expires after 60 minutes)
+    private val filePathCache = ConcurrentHashMap<String, CachedFilePath>()
+
+    // 60 requests / minute sliding window rate limiter for Telegram API resolution
+    private val requestTimestamps = ConcurrentLinkedDeque<Long>()
+
+    fun hasValidBotToken(): Boolean {
+        val token = botTokenProvider().trim()
+        return token.isNotEmpty() && token != PLACEHOLDER_TOKEN && token.contains(":")
+    }
+
+    fun getConfiguredBotUsername(): String {
+        val raw = botUsernameProvider().trim().removePrefix("@")
+        return if (raw.isBlank() || raw == PLACEHOLDER_USERNAME) "" else raw
+    }
+
+    fun getPrimaryAdminTelegramId(): String {
+        val raw = primaryAdminProvider().trim()
+        return if (raw.isBlank() || raw == "0") "" else raw
+    }
+
+    fun buildEditInBotUrl(): String? {
+        val username = getConfiguredBotUsername()
+        if (username.isBlank()) return null
+        val sanitized = username.filter { it.isLetterOrDigit() || it == '_' }
+        if (sanitized.isBlank()) return null
+        return "https://t.me/$sanitized"
+    }
+
+    /**
+     * Resolves a Telegram `file_id` into a Range-capable streaming URL.
+     * Supports HEAD verification and automatic single 404 retry -> 410 Gone.
+     */
+    suspend fun resolveStreamUrl(
+        fileId: String,
+        verifyWithHead: Boolean = true
+    ): MediaResolutionResult = withContext(Dispatchers.IO) {
+        if (!hasValidBotToken()) {
+            return@withContext MediaResolutionResult.MissingToken
+        }
+        if (fileId.isBlank()) {
+            return@withContext MediaResolutionResult.Error("Missing Telegram file_id")
+        }
+        if (!checkAndRecordRateLimit()) {
+            return@withContext MediaResolutionResult.RateLimited
+        }
+
+        val token = botTokenProvider().trim()
+
+        // Attempt 1: Use valid 50-min cached file_path or fetch fresh via getFile
+        val firstPath = getOrFetchFilePath(token, fileId, forceRefresh = false)
+            ?: return@withContext MediaResolutionResult.Gone410
+
+        val firstUrl = buildCdnUrl(token, firstPath.filePath)
+        if (!verifyWithHead) {
+            return@withContext MediaResolutionResult.Ready(
+                streamUrl = firstUrl,
+                filePath = firstPath.filePath,
+                contentLength = firstPath.fileSize,
+                supportsRange = true
+            )
+        }
+
+        when (val head = probeHead(firstUrl)) {
+            is HeadProbe.Available -> MediaResolutionResult.Ready(
+                streamUrl = firstUrl,
+                filePath = firstPath.filePath,
+                contentLength = head.contentLength ?: firstPath.fileSize,
+                supportsRange = head.supportsRange
+            )
+            HeadProbe.NotFound404 -> {
+                // Invalidate expired path and re-fetch once; if still missing -> 410 Gone
+                filePathCache.remove(fileId)
+                val retryPath = getOrFetchFilePath(token, fileId, forceRefresh = true)
+                    ?: return@withContext MediaResolutionResult.Gone410
+                val retryUrl = buildCdnUrl(token, retryPath.filePath)
+                when (val retryHead = probeHead(retryUrl)) {
+                    is HeadProbe.Available -> MediaResolutionResult.Ready(
+                        streamUrl = retryUrl,
+                        filePath = retryPath.filePath,
+                        contentLength = retryHead.contentLength ?: retryPath.fileSize,
+                        supportsRange = retryHead.supportsRange
+                    )
+                    HeadProbe.NotFound404 -> MediaResolutionResult.Gone410
+                    is HeadProbe.Failed -> MediaResolutionResult.Error(retryHead.reason)
+                }
+            }
+            is HeadProbe.Failed -> MediaResolutionResult.Error(head.reason)
+        }
+    }
+
+    /**
+     * Streams a Telegram media file directly to the device Downloads collection using
+     * zero-permission scoped storage (MediaStore on API 29+, app Downloads dir on API 24-28).
+     */
+    suspend fun downloadMediaToDevice(
+        context: Context,
+        fileId: String,
+        preferredFileName: String?,
+        mimeType: String?,
+        onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ): DownloadResult = withContext(Dispatchers.IO) {
+        if (!hasValidBotToken()) return@withContext DownloadResult.MissingToken
+
+        val resolved = resolveStreamUrl(fileId = fileId, verifyWithHead = true)
+        val ready = when (resolved) {
+            is MediaResolutionResult.Ready -> resolved
+            MediaResolutionResult.MissingToken -> return@withContext DownloadResult.MissingToken
+            MediaResolutionResult.Gone410 -> return@withContext DownloadResult.Gone410
+            MediaResolutionResult.RateLimited -> return@withContext DownloadResult.Error("Rate limit exceeded (60 req/min)")
+            is MediaResolutionResult.Error -> return@withContext DownloadResult.Error(resolved.message)
+        }
+
+        val fallbackName = ready.filePath.substringAfterLast('/').ifBlank { "telegram_media" }
+        val safeFileName = sanitizeFileName(preferredFileName?.takeIf { it.isNotBlank() } ?: fallbackName)
+        val safeMime = mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(safeFileName)
+
+        try {
+            val request = Request.Builder()
+                .url(ready.streamUrl)
+                .header("Cache-Control", "public, max-age=3600")
+                .get()
+                .build()
+
+            streamingOkHttpClient.newCall(request).execute().use { response ->
+                if (response.code == 404) {
+                    filePathCache.remove(fileId)
+                    return@withContext DownloadResult.Gone410
+                }
+                if (!response.isSuccessful) {
+                    return@withContext DownloadResult.Error("Download failed (HTTP ${response.code})")
+                }
+                val body = response.body ?: return@withContext DownloadResult.Error("Empty media response")
+                val totalBytes = body.contentLength().takeIf { it > 0 } ?: (ready.contentLength ?: -1L)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, safeFileName)
+                        put(MediaStore.Downloads.MIME_TYPE, safeMime)
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TelegramMenuHub")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = context.contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: return@withContext DownloadResult.Error("Could not create download entry")
+
+                    try {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            body.byteStream().use { input ->
+                                val buffer = ByteArray(16 * 1024)
+                                var readTotal = 0L
+                                while (true) {
+                                    val count = input.read(buffer)
+                                    if (count == -1) break
+                                    out.write(buffer, 0, count)
+                                    readTotal += count
+                                    onProgress(readTotal, totalBytes)
+                                }
+                                out.flush()
+                            }
+                        } ?: throw IOException("Unable to open output stream")
+
+                        val doneValues = ContentValues().apply {
+                            put(MediaStore.Downloads.IS_PENDING, 0)
+                        }
+                        resolver.update(uri, doneValues, null, null)
+                        DownloadResult.Success(displayName = safeFileName, savedUri = uri)
+                    } catch (e: Exception) {
+                        resolver.delete(uri, null, null)
+                        throw e
+                    }
+                } else {
+                    val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+                    if (!dir.exists()) dir.mkdirs()
+                    val destFile = File(dir, safeFileName)
+                    FileOutputStream(destFile).use { out ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(16 * 1024)
+                            var readTotal = 0L
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count == -1) break
+                                out.write(buffer, 0, count)
+                                readTotal += count
+                                onProgress(readTotal, totalBytes)
+                            }
+                            out.flush()
+                        }
+                    }
+                    DownloadResult.Success(displayName = safeFileName, savedUri = Uri.fromFile(destFile))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DownloadResult.Error(e.localizedMessage ?: "Download failed")
+        }
+    }
+
+    /**
+     * Verifies a Telegram Login Widget payload using Telegram's official HMAC-SHA256 algorithm:
+     * secret_key = SHA256(BOT_TOKEN)
+     * data_check_string = sorted "key=value" lines excluding "hash"
+     * valid iff hex(HMAC_SHA256(data_check_string, secret_key)) == hash
+     */
+    fun verifyTelegramAuthPayload(fields: Map<String, String>): Boolean {
+        if (!hasValidBotToken()) return false
+        val providedHash = fields["hash"]?.lowercase()?.trim() ?: return false
+        if (providedHash.length != 64) return false
+
+        val checkString = fields
+            .filterKeys { it != "hash" }
+            .filterValues { it.isNotBlank() }
+            .toSortedMap()
+            .entries
+            .joinToString("\n") { (k, v) -> "$k=$v" }
+
+        if (checkString.isBlank()) return false
+
+        return try {
+            val token = botTokenProvider().trim()
+            val secretKeyBytes = MessageDigest.getInstance("SHA-256")
+                .digest(token.toByteArray(Charsets.UTF_8))
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(secretKeyBytes, "HmacSHA256"))
+            val expectedHash = mac.doFinal(checkString.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            MessageDigest.isEqual(
+                expectedHash.toByteArray(Charsets.UTF_8),
+                providedHash.toByteArray(Charsets.UTF_8)
+            )
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun getOrFetchFilePath(
+        token: String,
+        fileId: String,
+        forceRefresh: Boolean
+    ): CachedFilePath? {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val cached = filePathCache[fileId]
+            if (cached != null && cached.expiresAtMillis > now) {
+                return cached
+            }
+        }
+
+        val encodedId = URLEncoder.encode(fileId, "UTF-8")
+        val url = "https://api.telegram.org/bot$token/getFile?file_id=$encodedId"
+        val request = Request.Builder().url(url).get().build()
+
+        return try {
+            streamingOkHttpClient.newCall(request).execute().use { response ->
+                val bodyStr = response.body?.string() ?: return null
+                if (!response.isSuccessful) return null
+                val json = JSONObject(bodyStr)
+                if (!json.optBoolean("ok", false)) return null
+                val resultObj = json.optJSONObject("result") ?: return null
+                val filePath = resultObj.optString("file_path", "").trim()
+                if (filePath.isEmpty()) return null
+                val fileSize = if (resultObj.has("file_size")) resultObj.optLong("file_size") else null
+                val entry = CachedFilePath(
+                    filePath = filePath,
+                    fileSize = fileSize,
+                    expiresAtMillis = now + CACHE_TTL_MILLIS
+                )
+                filePathCache[fileId] = entry
+                entry
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private sealed class HeadProbe {
+        data class Available(val contentLength: Long?, val supportsRange: Boolean) : HeadProbe()
+        data object NotFound404 : HeadProbe()
+        data class Failed(val reason: String) : HeadProbe()
+    }
+
+    private fun probeHead(cdnUrl: String): HeadProbe {
+        return try {
+            val request = Request.Builder()
+                .url(cdnUrl)
+                .head()
+                .header("Cache-Control", "public, max-age=3600")
+                .build()
+            streamingOkHttpClient.newCall(request).execute().use { response ->
+                when {
+                    response.code == 404 -> HeadProbe.NotFound404
+                    response.isSuccessful -> {
+                        val len = response.header("Content-Length")?.toLongOrNull()
+                        val acceptRanges = response.header("Accept-Ranges")
+                        val supportsRange = acceptRanges?.equals("bytes", ignoreCase = true) ?: true
+                        HeadProbe.Available(len, supportsRange)
+                    }
+                    else -> HeadProbe.Failed("Telegram CDN returned HTTP ${response.code}")
+                }
+            }
+        } catch (e: Exception) {
+            HeadProbe.Failed(e.localizedMessage ?: "Network error while checking media")
+        }
+    }
+
+    private fun buildCdnUrl(token: String, filePath: String): String {
+        val cleanPath = filePath.trimStart('/')
+        return "https://api.telegram.org/file/bot$token/$cleanPath"
+    }
+
+    @Synchronized
+    private fun checkAndRecordRateLimit(): Boolean {
+        val now = System.currentTimeMillis()
+        val windowStart = now - 60_000L
+        while (requestTimestamps.isNotEmpty() && (requestTimestamps.peekFirst() ?: 0L) < windowStart) {
+            requestTimestamps.pollFirst()
+        }
+        if (requestTimestamps.size >= MAX_REQUESTS_PER_MINUTE) {
+            return false
+        }
+        requestTimestamps.addLast(now)
+        return true
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        val cleaned = base.replace(Regex("[^a-zA-Z0-9._\\-\\u0600-\\u06FF ]"), "_")
+        return cleaned.ifBlank { "telegram_file" }.take(120)
+    }
+
+    private fun guessMimeType(fileName: String): String = when (fileName.substringAfterLast('.', "").lowercase()) {
+        "mp3" -> "audio/mpeg"
+        "ogg", "oga" -> "audio/ogg"
+        "m4a" -> "audio/mp4"
+        "wav" -> "audio/wav"
+        "mp4" -> "video/mp4"
+        "webm" -> "video/webm"
+        "gif" -> "image/gif"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "pdf" -> "application/pdf"
+        "zip" -> "application/zip"
+        else -> "application/octet-stream"
+    }
+
+    companion object {
+        private const val PLACEHOLDER_TOKEN = "YOUR_TELEGRAM_BOT_TOKEN"
+        private const val PLACEHOLDER_USERNAME = "YourBotUsername"
+        private const val CACHE_TTL_MILLIS = 50L * 60L * 1000L // 50 minutes
+        private const val MAX_REQUESTS_PER_MINUTE = 60
+    }
+}
