@@ -20,3 +20,6 @@ debug.keystore
 *-debug.log
 .build-outputs/
 public/assets/aistudio/
+bot_server/.env
+bot_server/firebase_key.json
+

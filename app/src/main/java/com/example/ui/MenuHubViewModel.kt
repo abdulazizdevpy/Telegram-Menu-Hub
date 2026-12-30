@@ -8,17 +8,10 @@ import com.example.data.AppPreferences
 import com.example.data.BotData
 import com.example.data.BotPost
 import com.example.data.BotRepository
-import com.example.data.BotTreeHelper
-import com.example.data.MediaStat
-import com.example.data.MenuButton
-import com.example.data.PostType
 import com.example.data.PreferencesRepository
-import com.example.data.UserProfile
 import com.example.media.DownloadResult
 import com.example.media.MediaResolutionResult
 import com.example.media.TelegramMediaService
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,10 +23,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
 
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
@@ -52,10 +41,7 @@ data class DownloadProgressState(
 class MenuHubViewModel(
     private val repository: BotRepository,
     val mediaService: TelegramMediaService,
-    private val preferencesRepository: PreferencesRepository,
-    val currentUserId: String,
-    val currentUserEmail: String?,
-    val currentUserDisplayName: String?
+    private val preferencesRepository: PreferencesRepository
 ) : ViewModel() {
 
     val preferences: StateFlow<AppPreferences> = preferencesRepository.preferencesFlow
@@ -65,7 +51,7 @@ class MenuHubViewModel(
             initialValue = AppPreferences()
         )
 
-    // Real-time /bot/data stream with two-tier Flow error unwrapping
+    // Real-time read-only observer of `/bot/data` updated by the external bot server
     val botDataState: StateFlow<UiState<BotData?>> = repository.observeBotData()
         .map<BotData?, UiState<BotData?>> { UiState.Success(it) }
         .catch { error ->
@@ -82,26 +68,6 @@ class MenuHubViewModel(
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
             initialValue = UiState.Loading
         )
-
-    val userProfile: StateFlow<UserProfile?> = repository.observeUserProfile(currentUserId)
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            emit(null)
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
-            initialValue = null
-        )
-
-    private val _isAdmin = MutableStateFlow(false)
-    val isAdmin: StateFlow<Boolean> = _isAdmin.asStateFlow()
-
-    private val _adminStatsState = MutableStateFlow<UiState<List<MediaStat>>>(UiState.Loading)
-    val adminStatsState: StateFlow<UiState<List<MediaStat>>> = _adminStatsState.asStateFlow()
 
     private val _currentPath = MutableStateFlow<List<Int>>(emptyList())
     val currentPath: StateFlow<List<Int>> = _currentPath.asStateFlow()
@@ -120,42 +86,6 @@ class MenuHubViewModel(
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
-
-    private var statsListeningStarted = false
-
-    init {
-        viewModelScope.launch {
-            val admin = repository.isUserAdmin(Firebase.auth.currentUser)
-            _isAdmin.value = admin
-            if (admin) {
-                startAdminStatsListener()
-            }
-        }
-        viewModelScope.launch {
-            // Ensure profile exists for the signed-in user
-            val display = currentUserDisplayName?.takeIf { it.isNotBlank() }
-                ?: currentUserEmail?.substringBefore('@')
-                ?: "Member"
-            repository.upsertUserProfile(displayName = display)
-        }
-    }
-
-    private fun startAdminStatsListener() {
-        if (statsListeningStarted) return
-        statsListeningStarted = true
-        viewModelScope.launch {
-            repository.observeAdminMediaStats()
-                .map<List<MediaStat>, UiState<List<MediaStat>>> { UiState.Success(it) }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    emit(UiState.Error((firestoreError ?: error).localizedMessage ?: "Failed to load stats"))
-                }
-                .collect { _adminStatsState.value = it }
-        }
-    }
 
     fun navigateTo(path: List<Int>) {
         _currentPath.value = path
@@ -189,10 +119,6 @@ class MenuHubViewModel(
         _snackbarMessage.value = null
     }
 
-    fun postMessage(msg: String) {
-        _snackbarMessage.value = msg
-    }
-
     fun toggleDarkTheme() {
         viewModelScope.launch {
             preferencesRepository.setDarkTheme(!preferences.value.darkTheme)
@@ -202,12 +128,6 @@ class MenuHubViewModel(
     fun toggleArabicLocale() {
         viewModelScope.launch {
             preferencesRepository.setArabicLocale(!preferences.value.arabicLocale)
-        }
-    }
-
-    fun togglePreviewAsUser() {
-        viewModelScope.launch {
-            preferencesRepository.setPreviewAsUser(!preferences.value.previewAsUser)
         }
     }
 
@@ -227,18 +147,6 @@ class MenuHubViewModel(
             _resolvedMedia.update { it - fileId }
             val res = mediaService.resolveStreamUrl(fileId = fileId, verifyWithHead = true)
             _resolvedMedia.update { it + (fileId to res) }
-        }
-    }
-
-    fun trackMediaPlay(post: BotPost) {
-        val fid = post.fileId ?: return
-        viewModelScope.launch {
-            repository.trackMediaEvent(
-                fileId = fid,
-                title = post.displayTitle,
-                mediaType = post.type,
-                isDownload = false
-            )
         }
     }
 
@@ -274,12 +182,6 @@ class MenuHubViewModel(
                         ))
                     }
                     _snackbarMessage.value = "${strings.downloadedToast}: ${result.displayName}"
-                    repository.trackMediaEvent(
-                        fileId = fid,
-                        title = post.displayTitle,
-                        mediaType = post.type,
-                        isDownload = true
-                    )
                 }
                 DownloadResult.MissingToken -> {
                     _downloadStates.update {
@@ -299,173 +201,6 @@ class MenuHubViewModel(
                     }
                     _snackbarMessage.value = result.message
                 }
-            }
-        }
-    }
-
-    fun saveTelegramIdentity(
-        telegramId: String,
-        username: String,
-        optionalHashPayload: Map<String, String> = emptyMap()
-    ) {
-        viewModelScope.launch {
-            val verified = if (optionalHashPayload.isNotEmpty()) {
-                mediaService.verifyTelegramAuthPayload(optionalHashPayload)
-            } else {
-                false
-            }
-            val display = userProfile.value?.displayName?.takeIf { it.isNotBlank() }
-                ?: currentUserDisplayName
-                ?: "Member"
-            val result = repository.upsertUserProfile(
-                displayName = display,
-                telegramId = telegramId,
-                telegramUsername = username,
-                telegramVerified = verified
-            )
-            if (result.isSuccess) {
-                _snackbarMessage.value = if (verified) {
-                    "Telegram account verified (HMAC-SHA256)"
-                } else {
-                    "Telegram profile saved"
-                }
-            } else {
-                _snackbarMessage.value = result.exceptionOrNull()?.localizedMessage ?: "Failed to save"
-            }
-        }
-    }
-
-    // --- Admin Firestore Actions (operate on real /bot/data) ---
-
-    fun initializeBotData() {
-        if (!_isAdmin.value) return
-        viewModelScope.launch {
-            val initial = BotData(
-                botState = "active",
-                mainPosts = emptyList(),
-                buttons = emptyList(),
-                buttonsLayout = emptyMap(),
-                buttonsLayoutUser = emptyMap()
-            )
-            val res = repository.saveBotData(initial)
-            if (res.isFailure) {
-                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to initialize"
-            }
-        }
-    }
-
-    fun toggleBotState() {
-        if (!_isAdmin.value) return
-        val current = (botDataState.value as? UiState.Success)?.data ?: return
-        viewModelScope.launch {
-            val next = current.copy(botState = if (current.active) "stopped" else "active")
-            val res = repository.saveBotData(next)
-            if (res.isFailure) {
-                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to update bot state"
-            }
-        }
-    }
-
-    fun addButtonAtCurrentPath(name: String, hidden: Boolean) {
-        if (!_isAdmin.value) return
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
-        val current = (botDataState.value as? UiState.Success)?.data ?: BotData()
-        val path = _currentPath.value
-
-        val newBtn = MenuButton(name = trimmed, hidden = hidden)
-        val updatedButtons = appendButtonAtPath(current.buttons, path, newBtn)
-        val pathKey = path.joinToString(separator = ", ", prefix = "[", postfix = "]")
-        val updatedAdminLayout = current.buttonsLayout.toMutableMap().apply {
-            val existing = this[pathKey] ?: emptyList()
-            this[pathKey] = existing + 1
-        }
-        val updatedUserLayout = current.buttonsLayoutUser.toMutableMap().apply {
-            if (!hidden) {
-                val existing = this[pathKey] ?: emptyList()
-                this[pathKey] = existing + 1
-            }
-        }
-
-        viewModelScope.launch {
-            val res = repository.saveBotData(
-                current.copy(
-                    buttons = updatedButtons,
-                    buttonsLayout = updatedAdminLayout,
-                    buttonsLayoutUser = updatedUserLayout
-                )
-            )
-            if (res.isFailure) {
-                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to add button"
-            }
-        }
-    }
-
-    fun addTextPostAtCurrentPath(markdownText: String) {
-        if (!_isAdmin.value) return
-        val trimmed = markdownText.trim()
-        if (trimmed.isEmpty()) return
-        val current = (botDataState.value as? UiState.Success)?.data ?: BotData()
-        val path = _currentPath.value
-
-        val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date())
-
-        val newPost = BotPost(
-            type = PostType.TEXT,
-            content = trimmed,
-            timestamp = isoNow
-        )
-
-        val updated = if (path.isEmpty()) {
-            current.copy(mainPosts = current.mainPosts + newPost)
-        } else {
-            current.copy(buttons = appendPostAtPath(current.buttons, path, newPost))
-        }
-
-        viewModelScope.launch {
-            val res = repository.saveBotData(updated)
-            if (res.isFailure) {
-                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to add post"
-            }
-        }
-    }
-
-    private fun appendButtonAtPath(
-        buttons: List<MenuButton>,
-        path: List<Int>,
-        newButton: MenuButton
-    ): List<MenuButton> {
-        if (path.isEmpty()) return buttons + newButton
-        val idx = path.first()
-        if (idx !in buttons.indices) return buttons
-        return buttons.mapIndexed { i, btn ->
-            if (i == idx) {
-                btn.copy(subButtons = appendButtonAtPath(btn.subButtons, path.drop(1), newButton))
-            } else {
-                btn
-            }
-        }
-    }
-
-    private fun appendPostAtPath(
-        buttons: List<MenuButton>,
-        path: List<Int>,
-        post: BotPost
-    ): List<MenuButton> {
-        if (path.isEmpty()) return buttons
-        val idx = path.first()
-        if (idx !in buttons.indices) return buttons
-        return buttons.mapIndexed { i, btn ->
-            if (i == idx) {
-                if (path.size == 1) {
-                    btn.copy(posts = btn.posts + post)
-                } else {
-                    btn.copy(subButtons = appendPostAtPath(btn.subButtons, path.drop(1), post))
-                }
-            } else {
-                btn
             }
         }
     }

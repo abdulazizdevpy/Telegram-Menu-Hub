@@ -15,8 +15,7 @@ private val Context.appPrefsDataStore: DataStore<Preferences> by preferencesData
 
 data class AppPreferences(
     val darkTheme: Boolean = true,
-    val arabicLocale: Boolean = true,
-    val previewAsUser: Boolean = false
+    val arabicLocale: Boolean = true
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -24,14 +23,12 @@ class PreferencesRepository(private val context: Context) {
     private object Keys {
         val DARK_THEME = booleanPreferencesKey("dark_theme")
         val ARABIC_LOCALE = booleanPreferencesKey("arabic_locale")
-        val PREVIEW_AS_USER = booleanPreferencesKey("preview_as_user")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.appPrefsDataStore.data.map { prefs ->
         AppPreferences(
             darkTheme = prefs[Keys.DARK_THEME] ?: true,
-            arabicLocale = prefs[Keys.ARABIC_LOCALE] ?: true,
-            previewAsUser = prefs[Keys.PREVIEW_AS_USER] ?: false
+            arabicLocale = prefs[Keys.ARABIC_LOCALE] ?: true
         )
     }
 
@@ -41,9 +38,5 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setArabicLocale(enabled: Boolean) {
         context.appPrefsDataStore.edit { it[Keys.ARABIC_LOCALE] = enabled }
-    }
-
-    suspend fun setPreviewAsUser(enabled: Boolean) {
-        context.appPrefsDataStore.edit { it[Keys.PREVIEW_AS_USER] = enabled }
     }
 }

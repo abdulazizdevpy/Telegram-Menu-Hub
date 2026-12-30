@@ -33,24 +33,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.PostAdd
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Translate
-import androidx.compose.material.icons.outlined.VisibilityOff
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -87,12 +79,12 @@ import coil.ImageLoader
 import com.example.data.BotData
 import com.example.data.BotTreeHelper
 import com.example.data.IndexedButton
+import com.example.data.SearchMatch
 import com.example.ui.AppStrings
 import com.example.ui.MenuHubViewModel
 import com.example.ui.UiState
 import com.example.ui.components.LoadingSkeletonList
 import com.example.ui.components.PostCardItem
-import com.example.ui.theme.AdminPurple
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.StatusActiveGreen
 import com.example.ui.theme.StatusStoppedAmber
@@ -102,17 +94,13 @@ import com.example.ui.theme.TelegramBlueBright
 @Composable
 fun MenuHubScreen(
     viewModel: MenuHubViewModel,
-    strings: AppStrings,
-    onSignOut: () -> Unit
+    strings: AppStrings
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
 
     val botDataState by viewModel.botDataState.collectAsStateWithLifecycle()
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
-    val isAdmin by viewModel.isAdmin.collectAsStateWithLifecycle()
-    val userProfile by viewModel.userProfile.collectAsStateWithLifecycle()
-    val adminStatsState by viewModel.adminStatsState.collectAsStateWithLifecycle()
     val currentPath by viewModel.currentPath.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val visiblePostCount by viewModel.visiblePostCount.collectAsStateWithLifecycle()
@@ -121,12 +109,7 @@ fun MenuHubScreen(
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
-    var showAccountSheet by remember { mutableStateOf(false) }
-    var showStatsScreen by remember { mutableStateOf(false) }
-    var showAddButtonDialog by remember { mutableStateOf(false) }
-    var showAddPostDialog by remember { mutableStateOf(false) }
-
-    val showHiddenForAdmin = isAdmin && !prefs.previewAsUser
+    var showSettingsDialog by remember { mutableStateOf(false) }
 
     // Dedicated Coil ImageLoader backed by our non-logging OkHttpClient
     val imageLoader = remember(context) {
@@ -143,25 +126,22 @@ fun MenuHubScreen(
         }
     }
 
-    // Native Android Back gesture navigates up the menu tree without leaving the app
-    BackHandler(enabled = showStatsScreen || currentPath.isNotEmpty()) {
-        if (showStatsScreen) {
-            showStatsScreen = false
-        } else {
-            viewModel.navigateUp()
+    val botData = (botDataState as? UiState.Success)?.data
+
+    // If the external bot removes or hides the currently viewed button, return safely to root
+    LaunchedEffect(botData, currentPath) {
+        if (botData != null && currentPath.isNotEmpty()) {
+            val activeButton = BotTreeHelper.getButtonAtPath(botData, currentPath)
+            if (activeButton == null || activeButton.hidden) {
+                viewModel.navigateHome()
+            }
         }
     }
 
-    if (showStatsScreen && isAdmin) {
-        AdminStatsScreen(
-            statsState = adminStatsState,
-            strings = strings,
-            onBack = { showStatsScreen = false }
-        )
-        return
+    // Native Android Back gesture navigates up the menu tree without leaving the app
+    BackHandler(enabled = currentPath.isNotEmpty()) {
+        viewModel.navigateUp()
     }
-
-    val botData = (botDataState as? UiState.Success)?.data
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -170,14 +150,12 @@ fun MenuHubScreen(
         topBar = {
             TelegramHubTopBar(
                 botData = botData,
-                isAdmin = isAdmin,
                 darkTheme = prefs.darkTheme,
                 strings = strings,
                 onLogoClick = { viewModel.navigateHome() },
                 onToggleLanguage = { viewModel.toggleArabicLocale() },
                 onToggleTheme = { viewModel.toggleDarkTheme() },
-                onOpenStats = { showStatsScreen = true },
-                onOpenAccount = { showAccountSheet = true }
+                onOpenSettings = { showSettingsDialog = true }
             )
         }
     ) { innerPadding ->
@@ -226,19 +204,14 @@ fun MenuHubScreen(
                     is UiState.Error -> {
                         ErrorStateCard(
                             message = state.message,
-                            strings = strings,
                             modifier = Modifier.padding(16.dp)
                         )
                     }
                     is UiState.Success -> {
                         val data = state.data
-                        if (data == null || (data.mainPosts.isEmpty() && data.buttons.isEmpty())) {
+                        if (data == null || (data.mainPosts.isEmpty() && data.buttons.none { !it.hidden })) {
                             EmptyBotMenuCard(
-                                isAdmin = isAdmin,
                                 strings = strings,
-                                onInitBotData = { viewModel.initializeBotData() },
-                                onAddButton = { showAddButtonDialog = true },
-                                onAddPost = { showAddPostDialog = true },
                                 modifier = Modifier.padding(16.dp)
                             )
                         } else {
@@ -293,19 +266,6 @@ fun MenuHubScreen(
                                 )
                             }
 
-                            // Admin quick toolbar (Edit in Bot + Add Button + Add Post)
-                            if (showHiddenForAdmin) {
-                                AdminActionStrip(
-                                    editInBotUrl = viewModel.mediaService.buildEditInBotUrl(),
-                                    strings = strings,
-                                    onOpenBot = { url ->
-                                        runCatching { uriHandler.openUri(url) }
-                                    },
-                                    onAddButton = { showAddButtonDialog = true },
-                                    onAddPost = { showAddPostDialog = true }
-                                )
-                            }
-
                             // Main animated menu content (SPA-style transition without reload)
                             AnimatedContent(
                                 targetState = Pair(currentPath, searchQuery.trim()),
@@ -314,11 +274,11 @@ fun MenuHubScreen(
                                 modifier = Modifier.weight(1f)
                             ) { (path, trimmedQuery) ->
                                 if (trimmedQuery.isNotEmpty()) {
-                                    val matches = remember(data, trimmedQuery, showHiddenForAdmin, strings.mainMenu) {
+                                    val matches = remember(data, trimmedQuery, strings.mainMenu) {
                                         BotTreeHelper.searchButtons(
                                             data = data,
                                             query = trimmedQuery,
-                                            showHidden = showHiddenForAdmin,
+                                            showHidden = false,
                                             rootLabel = strings.mainMenu
                                         )
                                     }
@@ -334,8 +294,12 @@ fun MenuHubScreen(
                                     val visiblePosts = remember(allPosts, visiblePostCount) {
                                         allPosts.take(visiblePostCount)
                                     }
-                                    val buttonRows = remember(data, path, showHiddenForAdmin) {
-                                        BotTreeHelper.getButtonRowsAtPath(data, path, showHiddenForAdmin)
+                                    val buttonRows = remember(data, path) {
+                                        BotTreeHelper.getButtonRowsAtPath(
+                                            data = data,
+                                            path = path,
+                                            showHidden = false
+                                        )
                                     }
 
                                     LazyColumn(
@@ -360,7 +324,6 @@ fun MenuHubScreen(
                                                 items = visiblePosts,
                                                 key = { idx, p -> "post_${path.joinToString("_")}_${idx}_${p.timestamp}_${p.fileId.orEmpty().take(8)}" }
                                             ) { idx, post ->
-                                                // Infinite scroll trigger near the end of loaded posts
                                                 if (idx == visiblePosts.lastIndex && visiblePosts.size < allPosts.size) {
                                                     LaunchedEffect(visiblePosts.size) {
                                                         viewModel.loadMorePosts()
@@ -379,7 +342,7 @@ fun MenuHubScreen(
                                                     onRetryResolve = { fid ->
                                                         viewModel.retryMediaResolution(fid)
                                                     },
-                                                    onPlayTracked = { viewModel.trackMediaPlay(it) },
+                                                    onPlayTracked = { },
                                                     onDownloadClick = {
                                                         viewModel.downloadMedia(context, it, strings)
                                                     }
@@ -465,50 +428,19 @@ fun MenuHubScreen(
         }
     }
 
-    if (showAccountSheet) {
-        AccountAndSettingsDialog(
-            userEmail = viewModel.currentUserEmail,
-            userDisplayName = userProfile?.displayName ?: viewModel.currentUserDisplayName,
-            userProfile = userProfile,
-            isAdmin = isAdmin,
+    if (showSettingsDialog) {
+        SettingsDialog(
             botActive = botData?.active ?: true,
+            botUrl = viewModel.mediaService.buildEditInBotUrl(),
             prefs = prefs,
-            primaryAdminTelegramId = viewModel.mediaService.getPrimaryAdminTelegramId(),
             strings = strings,
             onToggleDarkTheme = { viewModel.toggleDarkTheme() },
             onToggleArabicLocale = { viewModel.toggleArabicLocale() },
-            onTogglePreviewAsUser = { viewModel.togglePreviewAsUser() },
-            onToggleBotState = { viewModel.toggleBotState() },
-            onSaveTelegramLink = { tgId, username ->
-                viewModel.saveTelegramIdentity(tgId, username)
+            onOpenBot = { url ->
+                showSettingsDialog = false
+                runCatching { uriHandler.openUri(url) }
             },
-            onSignOut = {
-                showAccountSheet = false
-                onSignOut()
-            },
-            onDismiss = { showAccountSheet = false }
-        )
-    }
-
-    if (showAddButtonDialog && isAdmin) {
-        QuickAddButtonDialog(
-            strings = strings,
-            onConfirm = { name, hidden ->
-                viewModel.addButtonAtCurrentPath(name, hidden)
-                showAddButtonDialog = false
-            },
-            onDismiss = { showAddButtonDialog = false }
-        )
-    }
-
-    if (showAddPostDialog && isAdmin) {
-        QuickAddPostDialog(
-            strings = strings,
-            onConfirm = { content ->
-                viewModel.addTextPostAtCurrentPath(content)
-                showAddPostDialog = false
-            },
-            onDismiss = { showAddPostDialog = false }
+            onDismiss = { showSettingsDialog = false }
         )
     }
 }
@@ -516,14 +448,12 @@ fun MenuHubScreen(
 @Composable
 private fun TelegramHubTopBar(
     botData: BotData?,
-    isAdmin: Boolean,
     darkTheme: Boolean,
     strings: AppStrings,
     onLogoClick: () -> Unit,
     onToggleLanguage: () -> Unit,
     onToggleTheme: () -> Unit,
-    onOpenStats: () -> Unit,
-    onOpenAccount: () -> Unit
+    onOpenSettings: () -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -609,26 +539,13 @@ private fun TelegramHubTopBar(
                     )
                 }
 
-                if (isAdmin) {
-                    IconButton(
-                        onClick = onOpenStats,
-                        modifier = Modifier.testTag("admin_stats_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Analytics,
-                            contentDescription = strings.adminStats,
-                            tint = AdminPurple
-                        )
-                    }
-                }
-
                 IconButton(
-                    onClick = onOpenAccount,
-                    modifier = Modifier.testTag("account_settings_button")
+                    onClick = onOpenSettings,
+                    modifier = Modifier.testTag("settings_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.AccountCircle,
-                        contentDescription = strings.accountTitle
+                        imageVector = Icons.Outlined.Settings,
+                        contentDescription = strings.settingsTitle
                     )
                 }
             }
@@ -721,58 +638,6 @@ private fun BreadcrumbBar(
 }
 
 @Composable
-private fun AdminActionStrip(
-    editInBotUrl: String?,
-    strings: AppStrings,
-    onOpenBot: (String) -> Unit,
-    onAddButton: () -> Unit,
-    onAddPost: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        FilledTonalButton(
-            onClick = onAddButton,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.testTag("admin_add_button")
-        ) {
-            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(strings.addQuickButton, style = MaterialTheme.typography.labelMedium)
-        }
-        FilledTonalButton(
-            onClick = onAddPost,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.testTag("admin_add_post")
-        ) {
-            Icon(Icons.Filled.PostAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(strings.addQuickPost, style = MaterialTheme.typography.labelMedium)
-        }
-        if (editInBotUrl != null) {
-            OutlinedButton(
-                onClick = { onOpenBot(editInBotUrl) },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.testTag("edit_in_bot_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(strings.editInBot, style = MaterialTheme.typography.labelMedium)
-            }
-        }
-    }
-}
-
-@Composable
 private fun MenuGridButtonCard(
     indexedButton: IndexedButton,
     strings: AppStrings,
@@ -780,24 +645,17 @@ private fun MenuGridButtonCard(
     modifier: Modifier = Modifier
 ) {
     val button = indexedButton.button
-    val hasChildren = button.subButtons.isNotEmpty()
+    val visibleSubCount = remember(button.subButtons) { button.subButtons.count { !it.hidden } }
+    val hasChildren = visibleSubCount > 0
     val postCount = button.posts.size
 
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(16.dp),
-        color = if (button.hidden) {
-            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainer
-        },
+        color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             width = 1.dp,
-            color = if (button.hidden) {
-                AdminPurple.copy(alpha = 0.6f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
-            }
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
         ),
         tonalElevation = 1.dp,
         modifier = modifier.testTag("menu_btn_${indexedButton.fullPath.joinToString("_")}")
@@ -809,9 +667,7 @@ private fun MenuGridButtonCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (button.hidden) {
-                Text(text = "👻", style = MaterialTheme.typography.titleMedium)
-            } else if (hasChildren) {
+            if (hasChildren) {
                 Icon(
                     imageVector = Icons.Filled.Folder,
                     contentDescription = null,
@@ -829,9 +685,8 @@ private fun MenuGridButtonCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 val metaParts = buildList {
-                    if (hasChildren) add("📁 ${button.subButtons.size}")
+                    if (hasChildren) add("📁 $visibleSubCount")
                     if (postCount > 0) add("$postCount ${strings.itemsCountLabel}")
-                    if (button.hidden) add(strings.hiddenBadge)
                 }
                 if (metaParts.isNotEmpty()) {
                     Spacer(Modifier.height(2.dp))
@@ -857,7 +712,7 @@ private fun MenuGridButtonCard(
 
 @Composable
 private fun SearchResultsList(
-    matches: List<com.example.data.SearchMatch>,
+    matches: List<SearchMatch>,
     strings: AppStrings,
     onSelectPath: (List<Int>) -> Unit
 ) {
@@ -896,13 +751,7 @@ private fun SearchResultsList(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (match.button.hidden) {
-                        Icon(
-                            imageVector = Icons.Outlined.VisibilityOff,
-                            contentDescription = strings.hiddenBadge,
-                            tint = AdminPurple
-                        )
-                    } else if (match.button.subButtons.isNotEmpty()) {
+                    if (match.button.subButtons.any { !it.hidden }) {
                         Icon(
                             imageVector = Icons.Filled.Folder,
                             contentDescription = null,
@@ -963,11 +812,7 @@ private fun SectionHeaderRow(title: String, count: Int) {
 
 @Composable
 private fun EmptyBotMenuCard(
-    isAdmin: Boolean,
     strings: AppStrings,
-    onInitBotData: () -> Unit,
-    onAddButton: () -> Unit,
-    onAddPost: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -999,42 +844,6 @@ private fun EmptyBotMenuCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
-            if (isAdmin) {
-                Spacer(Modifier.height(20.dp))
-                Button(
-                    onClick = onInitBotData,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = TelegramBlue,
-                        contentColor = Color.White
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("init_bot_data_button")
-                ) {
-                    Text(strings.initBotData)
-                }
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = onAddButton,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(strings.addQuickButton, maxLines = 1)
-                    }
-                    FilledTonalButton(
-                        onClick = onAddPost,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(strings.addQuickPost, maxLines = 1)
-                    }
-                }
-            }
         }
     }
 }
@@ -1042,7 +851,6 @@ private fun EmptyBotMenuCard(
 @Composable
 private fun ErrorStateCard(
     message: String,
-    strings: AppStrings,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -1050,13 +858,10 @@ private fun ErrorStateCard(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.errorContainer
     ) {
-        Column(modifier = Modifier.padding(18.dp)) {
-            Text(
-                text = strings.appTitle,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onErrorContainer
-            )
-            Spacer(Modifier.height(6.dp))
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             Text(
                 text = message,
                 style = MaterialTheme.typography.bodyMedium,
