@@ -25,7 +25,10 @@ from firebase_admin import credentials, firestore
 
 FIREBASE_KEY_PATH = os.getenv("FIREBASE_KEY_PATH", "firebase_key.json")
 FIREBASE_KEY_JSON = os.getenv("FIREBASE_KEY_JSON", "").strip()
-FIRESTORE_DATABASE_ID = os.getenv("FIRESTORE_DATABASE_ID", "").strip()
+FIRESTORE_DATABASE_ID = os.getenv(
+    "FIRESTORE_DATABASE_ID",
+    "ai-studio-android-telegram-1109e378-51a9-4809-a291-7390e7ec5e3f",
+).strip()
 
 if not firebase_admin._apps:
     if FIREBASE_KEY_JSON:
@@ -64,7 +67,7 @@ TOKEN = os.getenv("BOT_TOKEN", "").strip()
 if not TOKEN:
     raise RuntimeError("Missing BOT_TOKEN environment variable. Set BOT_TOKEN in .env or server environment.")
 
-PRIMARY_ADMIN = int(os.getenv("PRIMARY_ADMIN", "0").strip() or "0")
+PRIMARY_ADMIN = int(os.getenv("PRIMARY_ADMIN", "8762461182").strip() or "8762461182")
 BOT_STATES = {"active": "Active", "stopped": "Stopped"}
 
 logging.basicConfig(

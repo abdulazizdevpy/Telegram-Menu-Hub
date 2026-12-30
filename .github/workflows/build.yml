@@ -100,25 +100,14 @@ jobs:
           EOF
           fi
 
-          if [ -n "$FIRESTORE_DATABASE_ID" ]; then
-            DB_ID="$FIRESTORE_DATABASE_ID"
-          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            DB_ID="(default)"
-          elif [ ! -f app/src/main/res/values/firebase_applet_config.xml ]; then
-            DB_ID="ai-studio-android-telegram-1109e378-51a9-4809-a291-7390e7ec5e3f"
-          else
-            DB_ID=""
-          fi
-
-          if [ -n "$DB_ID" ]; then
-            mkdir -p app/src/main/res/values
-            cat << EOF > app/src/main/res/values/firebase_applet_config.xml
+          DB_ID="${FIRESTORE_DATABASE_ID:-ai-studio-android-telegram-1109e378-51a9-4809-a291-7390e7ec5e3f}"
+          mkdir -p app/src/main/res/values
+          cat << EOF > app/src/main/res/values/firebase_applet_config.xml
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="firestore_database_id" translatable="false">${DB_ID}</string>
           </resources>
           EOF
-          fi
 
       - name: Prepare debug signing keystore
         env:
