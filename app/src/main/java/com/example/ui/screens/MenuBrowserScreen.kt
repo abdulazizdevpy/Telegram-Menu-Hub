@@ -6,8 +6,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,27 +20,22 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.LightMode
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -64,11 +57,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -86,10 +77,6 @@ import com.example.ui.UiState
 import com.example.ui.components.LoadingSkeletonList
 import com.example.ui.components.PostCardItem
 import com.example.ui.theme.MonoFontFamily
-import com.example.ui.theme.StatusActiveGreen
-import com.example.ui.theme.StatusStoppedAmber
-import com.example.ui.theme.TelegramBlue
-import com.example.ui.theme.TelegramBlueBright
 
 @Composable
 fun MenuHubScreen(
@@ -97,10 +84,8 @@ fun MenuHubScreen(
     strings: AppStrings
 ) {
     val context = LocalContext.current
-    val uriHandler = LocalUriHandler.current
 
     val botDataState by viewModel.botDataState.collectAsStateWithLifecycle()
-    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val currentPath by viewModel.currentPath.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val visiblePostCount by viewModel.visiblePostCount.collectAsStateWithLifecycle()
@@ -109,7 +94,7 @@ fun MenuHubScreen(
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
-    var showSettingsDialog by remember { mutableStateOf(false) }
+    var isSearchExpanded by remember { mutableStateOf(false) }
 
     // Dedicated Coil ImageLoader backed by our non-logging OkHttpClient
     val imageLoader = remember(context) {
@@ -127,6 +112,7 @@ fun MenuHubScreen(
     }
 
     val botData = (botDataState as? UiState.Success)?.data
+    val hasContent = botData != null && (botData.mainPosts.isNotEmpty() || botData.buttons.any { !it.hidden })
 
     // If the external bot removes or hides the currently viewed button, return safely to root
     LaunchedEffect(botData, currentPath) {
@@ -138,9 +124,14 @@ fun MenuHubScreen(
         }
     }
 
-    // Native Android Back gesture navigates up the menu tree without leaving the app
-    BackHandler(enabled = currentPath.isNotEmpty()) {
-        viewModel.navigateUp()
+    // Native Android Back gesture closes search first, then navigates up the menu tree
+    BackHandler(enabled = isSearchExpanded || currentPath.isNotEmpty()) {
+        if (isSearchExpanded) {
+            isSearchExpanded = false
+            viewModel.updateSearchQuery("")
+        } else {
+            viewModel.navigateUp()
+        }
     }
 
     Scaffold(
@@ -148,15 +139,23 @@ fun MenuHubScreen(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TelegramHubTopBar(
-                botData = botData,
-                darkTheme = prefs.darkTheme,
-                strings = strings,
-                onLogoClick = { viewModel.navigateHome() },
-                onToggleLanguage = { viewModel.toggleArabicLocale() },
-                onToggleTheme = { viewModel.toggleDarkTheme() },
-                onOpenSettings = { showSettingsDialog = true }
-            )
+            if (hasContent && botData != null) {
+                CompactNavigationHeader(
+                    data = botData,
+                    currentPath = currentPath,
+                    isSearchExpanded = isSearchExpanded,
+                    searchQuery = searchQuery,
+                    strings = strings,
+                    onBack = { viewModel.navigateUp() },
+                    onSelectPath = { viewModel.navigateTo(it) },
+                    onOpenSearch = { isSearchExpanded = true },
+                    onCloseSearch = {
+                        isSearchExpanded = false
+                        viewModel.updateSearchQuery("")
+                    },
+                    onSearchQueryChange = { viewModel.updateSearchQuery(it) }
+                )
+            }
         }
     ) { innerPadding ->
         Box(
@@ -215,60 +214,9 @@ fun MenuHubScreen(
                                 modifier = Modifier.padding(16.dp)
                             )
                         } else {
-                            // Search Bar
-                            OutlinedTextField(
-                                value = searchQuery,
-                                onValueChange = { viewModel.updateSearchQuery(it) },
-                                placeholder = {
-                                    Text(
-                                        text = strings.searchPlaceholder,
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Filled.Search,
-                                        contentDescription = strings.searchPlaceholder
-                                    )
-                                },
-                                trailingIcon = {
-                                    if (searchQuery.isNotEmpty()) {
-                                        IconButton(onClick = { viewModel.updateSearchQuery("") }) {
-                                            Icon(
-                                                imageVector = Icons.Filled.Close,
-                                                contentDescription = strings.close
-                                            )
-                                        }
-                                    }
-                                },
-                                singleLine = true,
-                                shape = RoundedCornerShape(16.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                                    .testTag("search_buttons_input")
-                            )
-
-                            // Breadcrumb + Back navigation bar
-                            if (currentPath.isNotEmpty() || searchQuery.isBlank()) {
-                                BreadcrumbBar(
-                                    data = data,
-                                    currentPath = currentPath,
-                                    strings = strings,
-                                    onBack = { viewModel.navigateUp() },
-                                    onSelectPath = { viewModel.navigateTo(it) }
-                                )
-                            }
-
                             // Main animated menu content (SPA-style transition without reload)
                             AnimatedContent(
-                                targetState = Pair(currentPath, searchQuery.trim()),
+                                targetState = Pair(currentPath, if (isSearchExpanded) searchQuery.trim() else ""),
                                 transitionSpec = { fadeIn() togetherWith fadeOut() },
                                 label = "menu_level_transition",
                                 modifier = Modifier.weight(1f)
@@ -285,7 +233,10 @@ fun MenuHubScreen(
                                     SearchResultsList(
                                         matches = matches,
                                         strings = strings,
-                                        onSelectPath = { viewModel.navigateTo(it) }
+                                        onSelectPath = {
+                                            isSearchExpanded = false
+                                            viewModel.navigateTo(it)
+                                        }
                                     )
                                 } else {
                                     val allPosts = remember(data, path) {
@@ -306,7 +257,7 @@ fun MenuHubScreen(
                                         contentPadding = PaddingValues(
                                             start = 16.dp,
                                             end = 16.dp,
-                                            top = 8.dp,
+                                            top = 10.dp,
                                             bottom = 28.dp
                                         ),
                                         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -427,212 +378,164 @@ fun MenuHubScreen(
             }
         }
     }
-
-    if (showSettingsDialog) {
-        SettingsDialog(
-            botActive = botData?.active ?: true,
-            botUrl = viewModel.mediaService.buildEditInBotUrl(),
-            prefs = prefs,
-            strings = strings,
-            onToggleDarkTheme = { viewModel.toggleDarkTheme() },
-            onToggleArabicLocale = { viewModel.toggleArabicLocale() },
-            onOpenBot = { url ->
-                showSettingsDialog = false
-                runCatching { uriHandler.openUri(url) }
-            },
-            onDismiss = { showSettingsDialog = false }
-        )
-    }
 }
 
 @Composable
-private fun TelegramHubTopBar(
-    botData: BotData?,
-    darkTheme: Boolean,
-    strings: AppStrings,
-    onLogoClick: () -> Unit,
-    onToggleLanguage: () -> Unit,
-    onToggleTheme: () -> Unit,
-    onOpenSettings: () -> Unit
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 2.dp
-    ) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onLogoClick() }
-                        .padding(horizontal = 4.dp, vertical = 4.dp)
-                        .testTag("home_logo_button")
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(Brush.linearGradient(listOf(TelegramBlueBright, TelegramBlue))),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = strings.appTitle,
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = strings.appTitle,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (botData != null) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(if (botData.active) StatusActiveGreen else StatusStoppedAmber)
-                                )
-                                Text(
-                                    text = if (botData.active) strings.statusActive else strings.statusStopped,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-
-                IconButton(
-                    onClick = onToggleLanguage,
-                    modifier = Modifier.testTag("toggle_language_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Translate,
-                        contentDescription = strings.languageToggle
-                    )
-                }
-
-                IconButton(
-                    onClick = onToggleTheme,
-                    modifier = Modifier.testTag("toggle_theme_button")
-                ) {
-                    Icon(
-                        imageVector = if (darkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
-                        contentDescription = strings.darkMode
-                    )
-                }
-
-                IconButton(
-                    onClick = onOpenSettings,
-                    modifier = Modifier.testTag("settings_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Settings,
-                        contentDescription = strings.settingsTitle
-                    )
-                }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-        }
-    }
-}
-
-@Composable
-private fun BreadcrumbBar(
+private fun CompactNavigationHeader(
     data: BotData,
     currentPath: List<Int>,
+    isSearchExpanded: Boolean,
+    searchQuery: String,
     strings: AppStrings,
     onBack: () -> Unit,
-    onSelectPath: (List<Int>) -> Unit
+    onSelectPath: (List<Int>) -> Unit,
+    onOpenSearch: () -> Unit,
+    onCloseSearch: () -> Unit,
+    onSearchQueryChange: (String) -> Unit
 ) {
     val breadcrumbs = remember(data, currentPath, strings.mainMenu) {
         BotTreeHelper.getBreadcrumbs(data, currentPath, strings.mainMenu)
     }
+    val focusRequester = remember { FocusRequester() }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp
     ) {
-        if (currentPath.isNotEmpty()) {
-            IconButton(
-                onClick = onBack,
-                modifier = Modifier.testTag("menu_back_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = strings.back
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            breadcrumbs.forEachIndexed { idx, segment ->
-                val isLast = idx == breadcrumbs.lastIndex
-                TextButton(
-                    onClick = { onSelectPath(segment.path) },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    if (idx == 0) {
-                        Icon(
-                            imageVector = Icons.Filled.Home,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
+        Column(modifier = Modifier.statusBarsPadding()) {
+            AnimatedContent(
+                targetState = isSearchExpanded,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "search_bar_toggle"
+            ) { expanded ->
+                if (expanded) {
+                    LaunchedEffect(Unit) {
+                        runCatching { focusRequester.requestFocus() }
                     }
-                    Text(
-                        text = segment.label,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (isLast) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isLast) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (!isLast) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = onSearchQueryChange,
+                            placeholder = {
+                                Text(
+                                    text = strings.searchPlaceholder,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Search,
+                                    contentDescription = strings.searchPlaceholder
+                                )
+                            },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = onCloseSearch,
+                                    modifier = Modifier.testTag("close_search_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = strings.close
+                                    )
+                                }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                                .testTag("search_buttons_input")
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (currentPath.isNotEmpty()) {
+                            IconButton(
+                                onClick = onBack,
+                                modifier = Modifier.testTag("menu_back_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = strings.back
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            breadcrumbs.forEachIndexed { idx, segment ->
+                                val isLast = idx == breadcrumbs.lastIndex
+                                TextButton(
+                                    onClick = { onSelectPath(segment.path) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    if (idx == 0) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Home,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                    }
+                                    Text(
+                                        text = segment.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = if (isLast) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isLast) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (!isLast) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        IconButton(
+                            onClick = onOpenSearch,
+                            modifier = Modifier.testTag("open_search_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Search,
+                                contentDescription = strings.searchPlaceholder
+                            )
+                        }
+                    }
                 }
             }
-        }
-
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh
-        ) {
-            Text(
-                text = BotTreeHelper.formatPathUrl(currentPath),
-                style = MaterialTheme.typography.labelSmall,
-                fontFamily = MonoFontFamily,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         }
     }
 }
@@ -645,9 +548,7 @@ private fun MenuGridButtonCard(
     modifier: Modifier = Modifier
 ) {
     val button = indexedButton.button
-    val visibleSubCount = remember(button.subButtons) { button.subButtons.count { !it.hidden } }
-    val hasChildren = visibleSubCount > 0
-    val postCount = button.posts.size
+    val hasChildren = remember(button.subButtons) { button.subButtons.any { !it.hidden } }
 
     Surface(
         onClick = onClick,
@@ -676,29 +577,14 @@ private fun MenuGridButtonCard(
                 )
             }
 
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = button.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                val metaParts = buildList {
-                    if (hasChildren) add("📁 $visibleSubCount")
-                    if (postCount > 0) add("$postCount ${strings.itemsCountLabel}")
-                }
-                if (metaParts.isNotEmpty()) {
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = metaParts.joinToString(" • "),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
+            Text(
+                text = button.name,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
 
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,

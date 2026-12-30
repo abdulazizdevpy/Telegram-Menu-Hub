@@ -37,10 +37,9 @@ data class BotPost(
 ) {
     val displayTitle: String
         get() = when (type) {
-            PostType.AUDIO -> listOfNotNull(
-                title?.takeIf { it.isNotBlank() },
-                performer?.takeIf { it.isNotBlank() }
-            ).joinToString(" — ").ifBlank { fileName ?: "Audio Track" }
+            PostType.AUDIO -> title?.takeIf { it.isNotBlank() }
+                ?: fileName?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
+                ?: "Audio Track"
             PostType.DOCUMENT -> fileName?.takeIf { it.isNotBlank() } ?: "Document"
             PostType.VOICE -> caption?.takeIf { it.isNotBlank() } ?: "Voice Message"
             PostType.VIDEO -> caption?.takeIf { it.isNotBlank() } ?: fileName ?: "Video"

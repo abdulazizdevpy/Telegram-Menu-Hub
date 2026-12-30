@@ -8,17 +8,13 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.data.AppPreferences
 import com.example.data.BotRepository
 import com.example.data.PreferencesRepository
 import com.example.media.TelegramMediaService
@@ -63,19 +59,18 @@ class MainActivity : ComponentActivity() {
 private fun TelegramMenuHubApp(
     onThemeChanged: (Boolean) -> Unit
 ) {
-    val context = LocalContext.current
-    val prefsRepo = remember(context) { PreferencesRepository(context.applicationContext) }
-    val prefs by prefsRepo.preferencesFlow.collectAsStateWithLifecycle(initialValue = AppPreferences())
+    val darkTheme = true
+    val arabicLocale = true
 
-    LaunchedEffect(prefs.darkTheme) {
-        onThemeChanged(prefs.darkTheme)
+    LaunchedEffect(darkTheme) {
+        onThemeChanged(darkTheme)
     }
 
-    val layoutDirection = if (prefs.arabicLocale) LayoutDirection.Rtl else LayoutDirection.Ltr
-    val strings = remember(prefs.arabicLocale) { appStrings(prefs.arabicLocale) }
+    val layoutDirection = LayoutDirection.Rtl
+    val strings = remember(arabicLocale) { appStrings(arabicLocale) }
 
     CompositionLocalProvider(LocalLayoutDirection provides layoutDirection) {
-        TelegramMenuHubTheme(darkTheme = prefs.darkTheme) {
+        TelegramMenuHubTheme(darkTheme = darkTheme) {
             val hubViewModel: MenuHubViewModel = viewModel(
                 factory = viewModelFactory {
                     initializer {

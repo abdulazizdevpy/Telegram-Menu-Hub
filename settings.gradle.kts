@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Telegram Menu Hub"
+rootProject.name = "Audio Library"
 
 include(":app")

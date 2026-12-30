@@ -16,6 +16,7 @@ data class AppStrings(
     val downloadedToast: String,
     val playAudio: String,
     val pauseAudio: String,
+    val audioLabel: String,
     val voiceMessage: String,
     val videoStream: String,
     val documentLabel: String,
@@ -39,7 +40,7 @@ data class AppStrings(
 
 fun appStrings(arabic: Boolean): AppStrings = if (arabic) {
     AppStrings(
-        appTitle = "مركز قوائم تيليجرام",
+        appTitle = "المكتبة الصوتية",
         appSubtitle = "متصل مباشرة بقوائم البوت",
         mainMenu = "القائمة الرئيسية",
         searchPlaceholder = "ابحث في الأزرار والقوائم...",
@@ -54,6 +55,7 @@ fun appStrings(arabic: Boolean): AppStrings = if (arabic) {
         downloadedToast = "تم الحفظ في التنزيلات",
         playAudio = "تشغيل الصوت",
         pauseAudio = "إيقاف مؤقت",
+        audioLabel = "ملف صوتي",
         voiceMessage = "رسالة صوتية",
         videoStream = "بث فيديو",
         documentLabel = "مستند",
@@ -76,7 +78,7 @@ fun appStrings(arabic: Boolean): AppStrings = if (arabic) {
     )
 } else {
     AppStrings(
-        appTitle = "Telegram Menu Hub",
+        appTitle = "Audio Library",
         appSubtitle = "Synced live with your Telegram Bot",
         mainMenu = "Main Menu",
         searchPlaceholder = "Search buttons and menus...",
@@ -91,6 +93,7 @@ fun appStrings(arabic: Boolean): AppStrings = if (arabic) {
         downloadedToast = "Saved to Downloads",
         playAudio = "Play audio",
         pauseAudio = "Pause",
+        audioLabel = "Audio",
         voiceMessage = "Voice Message",
         videoStream = "Cloud Video",
         documentLabel = "Document",

@@ -67,10 +67,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -84,6 +87,31 @@ import com.example.ui.theme.MonoFontFamily
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 
+/**
+ * Ensures only one cloud audio/voice player plays at a time.
+ */
+private object ActiveAudioCoordinator {
+    private var activePlayer: ExoPlayer? = null
+
+    fun onPlayerStarting(player: ExoPlayer) {
+        val previous = activePlayer
+        if (previous != null && previous !== player) {
+            runCatching {
+                if (previous.isPlaying || previous.playWhenReady) {
+                    previous.pause()
+                }
+            }
+        }
+        activePlayer = player
+    }
+
+    fun onPlayerReleased(player: ExoPlayer) {
+        if (activePlayer === player) {
+            activePlayer = null
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 private fun rememberStreamingExoPlayer(
@@ -92,6 +120,7 @@ private fun rememberStreamingExoPlayer(
     autoPlay: Boolean = false,
     muted: Boolean = false,
     loop: Boolean = false,
+    fastStartBuffer: Boolean = false,
     onPlayStarted: () -> Unit = {}
 ): ExoPlayer? {
     val context = LocalContext.current
@@ -100,16 +129,27 @@ private fun rememberStreamingExoPlayer(
     val player = remember(streamUrl) {
         val dataSourceFactory = OkHttpDataSource.Factory(mediaService.streamingOkHttpClient)
             .setDefaultRequestProperties(mapOf("Cache-Control" to "public, max-age=3600"))
-        ExoPlayer.Builder(context)
+        val builder = ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .build()
-            .apply {
-                setMediaItem(MediaItem.fromUri(streamUrl))
-                volume = if (muted) 0f else 1f
-                repeatMode = if (loop) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
-                playWhenReady = autoPlay
-                prepare()
-            }
+        if (fastStartBuffer) {
+            val loadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    /* minBufferMs = */ 15_000,
+                    /* maxBufferMs = */ 30_000,
+                    /* bufferForPlaybackMs = */ 400,
+                    /* bufferForPlaybackAfterRebufferMs = */ 1_000
+                )
+                .setBackBuffer(5_000, true)
+                .build()
+            builder.setLoadControl(loadControl)
+        }
+        builder.build().apply {
+            setMediaItem(MediaItem.fromUri(streamUrl))
+            volume = if (muted) 0f else 1f
+            repeatMode = if (loop) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
+            playWhenReady = autoPlay
+            prepare()
+        }
     }
 
     var tracked by remember(streamUrl) { mutableStateOf(false) }
@@ -125,6 +165,7 @@ private fun rememberStreamingExoPlayer(
         }
         player.addListener(listener)
         onDispose {
+            ActiveAudioCoordinator.onPlayerReleased(player)
             player.removeListener(listener)
             player.release()
         }
@@ -133,9 +174,11 @@ private fun rememberStreamingExoPlayer(
 }
 
 /**
- * Cloud-streamed Audio / Voice player with interactive waveform scrubber, Range seeking,
- * optional playback speed toggle for voice notes, and direct download action.
+ * Cloud-streamed Audio / Voice player that automatically resolves and pre-buffers the beginning
+ * of the audio file so playback starts immediately on tap, displays exact file title & performer
+ * (from Telegram metadata or embedded ID3 tags), supports waveform Range seeking and download.
  */
+@OptIn(UnstableApi::class)
 @Composable
 fun CloudAudioPlayerCard(
     post: BotPost,
@@ -150,52 +193,133 @@ fun CloudAudioPlayerCard(
     onDownloadClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var userActivated by remember(post.fileId) { mutableStateOf(false) }
+    // Automatically resolve and prepare audio as soon as the card enters the viewport
+    LaunchedEffect(post.fileId) {
+        onRequestResolve()
+    }
+
     val readyUrl = (resolution as? MediaResolutionResult.Ready)?.streamUrl
-    val activeUrl = if (userActivated) readyUrl else null
 
     val exoPlayer = rememberStreamingExoPlayer(
         mediaService = mediaService,
-        streamUrl = activeUrl,
-        autoPlay = true,
+        streamUrl = readyUrl,
+        autoPlay = false,
+        fastStartBuffer = true,
         onPlayStarted = onPlayTracked
     )
 
+    var pendingPlay by remember(post.fileId) { mutableStateOf(false) }
+    var playRequested by remember(post.fileId) { mutableStateOf(false) }
     var isPlaying by remember(post.fileId) { mutableStateOf(false) }
     var isBuffering by remember(post.fileId) { mutableStateOf(false) }
     var positionMs by remember(post.fileId) { mutableLongStateOf(0L) }
     var durationMs by remember(post.fileId) { mutableLongStateOf(0L) }
+    var bufferedFraction by remember(post.fileId) { mutableFloatStateOf(0f) }
     var playbackSpeed by remember(post.fileId) { mutableFloatStateOf(1.0f) }
     var playerError by remember(post.fileId) { mutableStateOf<String?>(null) }
+    var hasAutoRetried by remember(post.fileId) { mutableStateOf(false) }
+    var embeddedTitle by remember(post.fileId) { mutableStateOf<String?>(null) }
+    var embeddedPerformer by remember(post.fileId) { mutableStateOf<String?>(null) }
+
+    // If the user tapped Play while the URL was still resolving, begin immediately once ready
+    LaunchedEffect(exoPlayer, pendingPlay) {
+        if (exoPlayer != null && pendingPlay) {
+            pendingPlay = false
+            playRequested = true
+            ActiveAudioCoordinator.onPlayerStarting(exoPlayer)
+            exoPlayer.play()
+        }
+    }
+
+    // Cancel pending play if resolution failed so the button stops spinning
+    LaunchedEffect(resolution) {
+        if (resolution != null && resolution !is MediaResolutionResult.Ready) {
+            pendingPlay = false
+            playRequested = false
+        }
+    }
 
     LaunchedEffect(exoPlayer) {
         if (exoPlayer == null) return@LaunchedEffect
+
+        fun updateFromMetadata(metadata: MediaMetadata) {
+            val metaTitle = metadata.title?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val metaArtist = (metadata.artist ?: metadata.albumArtist)
+                ?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            if (metaTitle != null) embeddedTitle = metaTitle
+            if (metaArtist != null) embeddedPerformer = metaArtist
+        }
+
+        updateFromMetadata(exoPlayer.mediaMetadata)
+
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 isBuffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) {
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                    playerError = null
+                } else if (state == Player.STATE_ENDED) {
+                    playRequested = false
                 }
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (!playing && !exoPlayer.playWhenReady) {
+                    playRequested = false
+                }
+            }
+
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                updateFromMetadata(mediaMetadata)
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                playerError = error.localizedMessage ?: "Streaming error"
+                val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                if ((httpCode == 404 || httpCode == 410) && !hasAutoRetried) {
+                    hasAutoRetried = true
+                    onRetryResolve()
+                } else {
+                    playRequested = false
+                    playerError = error.localizedMessage ?: "Streaming error"
+                }
             }
         }
         exoPlayer.addListener(listener)
         try {
             while (true) {
                 positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                if (exoPlayer.duration > 0) durationMs = exoPlayer.duration
+                if (exoPlayer.duration > 0L) {
+                    durationMs = exoPlayer.duration
+                    bufferedFraction = (exoPlayer.bufferedPosition.toFloat() / durationMs.toFloat())
+                        .coerceIn(0f, 1f)
+                } else {
+                    bufferedFraction = (exoPlayer.bufferedPercentage / 100f).coerceIn(0f, 1f)
+                }
                 delay(200L)
             }
         } finally {
             exoPlayer.removeListener(listener)
         }
+    }
+
+    // Audio title & performer as present in the audio file (Telegram metadata or embedded ID3 tags)
+    val audioTitle = if (isVoice) {
+        post.title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: post.caption?.trim()?.takeIf { it.isNotEmpty() }
+            ?: strings.voiceMessage
+    } else {
+        post.title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: embeddedTitle
+            ?: post.fileName?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() }
+            ?: strings.audioLabel
+    }
+
+    val audioPerformer = if (isVoice) {
+        post.performer?.trim()?.takeIf { it.isNotEmpty() }
+    } else {
+        post.performer?.trim()?.takeIf { it.isNotEmpty() }
+            ?: embeddedPerformer
     }
 
     // Deterministic decorative waveform heights seeded by file_id
@@ -208,6 +332,7 @@ fun CloudAudioPlayerCard(
     }
 
     val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val showPlaySpinner = pendingPlay || (playRequested && isBuffering)
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -227,13 +352,29 @@ fun CloudAudioPlayerCard(
                 FilledIconButton(
                     onClick = {
                         playerError = null
-                        if (!userActivated) {
-                            userActivated = true
-                            onRequestResolve()
-                        } else if (exoPlayer != null) {
-                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                        if (exoPlayer != null) {
+                            if (exoPlayer.isPlaying) {
+                                playRequested = false
+                                exoPlayer.pause()
+                            } else {
+                                if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                    exoPlayer.seekTo(0L)
+                                }
+                                if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                                    exoPlayer.prepare()
+                                }
+                                playRequested = true
+                                ActiveAudioCoordinator.onPlayerStarting(exoPlayer)
+                                exoPlayer.play()
+                            }
                         } else {
-                            onRetryResolve()
+                            pendingPlay = true
+                            playRequested = true
+                            if (resolution == null) {
+                                onRequestResolve()
+                            } else {
+                                onRetryResolve()
+                            }
                         }
                     },
                     colors = IconButtonDefaults.filledIconButtonColors(
@@ -242,7 +383,7 @@ fun CloudAudioPlayerCard(
                     ),
                     modifier = Modifier.testTag("audio_play_button_${post.fileId.orEmpty().take(8)}")
                 ) {
-                    if (isBuffering || (userActivated && resolution == null)) {
+                    if (showPlaySpinner) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
                             strokeWidth = 2.dp,
@@ -268,16 +409,17 @@ fun CloudAudioPlayerCard(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = if (isVoice) strings.voiceMessage else post.displayTitle,
+                            text = audioTitle,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (!isVoice && !post.performer.isNullOrBlank() && !post.title.isNullOrBlank()) {
+                    if (!audioPerformer.isNullOrBlank()) {
+                        Spacer(Modifier.height(2.dp))
                         Text(
-                            text = post.performer,
+                            text = audioPerformer,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -315,9 +457,10 @@ fun CloudAudioPlayerCard(
 
             Spacer(Modifier.height(12.dp))
 
-            // Interactive Waveform Scrubber (supports HTTP Range seeking)
+            // Interactive Waveform Scrubber (shows pre-buffered segment + playback progress)
             val activeColor = MaterialTheme.colorScheme.primary
-            val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f)
+            val bufferedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
+            val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.22f)
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -327,8 +470,9 @@ fun CloudAudioPlayerCard(
                             if (exoPlayer != null && durationMs > 0L && size.width > 0) {
                                 val fraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
                                 exoPlayer.seekTo((fraction * durationMs).toLong())
-                            } else if (!userActivated) {
-                                userActivated = true
+                            } else {
+                                pendingPlay = true
+                                playRequested = true
                                 onRequestResolve()
                             }
                         }
@@ -342,8 +486,13 @@ fun CloudAudioPlayerCard(
                     val left = idx * (barWidth + gap)
                     val top = (size.height - barHeight) / 2f
                     val barFraction = idx.toFloat() / barCount.toFloat()
+                    val barColor = when {
+                        barFraction <= progress && progress > 0f -> activeColor
+                        barFraction <= bufferedFraction && bufferedFraction > 0f -> bufferedColor
+                        else -> inactiveColor
+                    }
                     drawRoundRect(
-                        color = if (barFraction <= progress) activeColor else inactiveColor,
+                        color = barColor,
                         topLeft = Offset(left, top),
                         size = Size(barWidth, barHeight),
                         cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
@@ -373,13 +522,17 @@ fun CloudAudioPlayerCard(
             }
 
             MediaErrorBannerIfNeeded(
-                resolution = if (userActivated) resolution else null,
+                resolution = resolution,
                 playerError = playerError,
                 strings = strings,
-                onRetry = onRetryResolve
+                onRetry = {
+                    playerError = null
+                    hasAutoRetried = false
+                    onRetryResolve()
+                }
             )
 
-            if (!post.caption.isNullOrBlank()) {
+            if (!post.caption.isNullOrBlank() && (!isVoice || post.caption.trim() != audioTitle)) {
                 Spacer(Modifier.height(8.dp))
                 MarkdownText(
                     markdown = post.caption,

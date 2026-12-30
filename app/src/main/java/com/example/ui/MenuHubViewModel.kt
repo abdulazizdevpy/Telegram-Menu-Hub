@@ -131,22 +131,34 @@ class MenuHubViewModel(
         }
     }
 
-    fun ensureMediaResolved(fileId: String?, verifyWithHead: Boolean = true) {
+    private val resolvingFileIds = mutableSetOf<String>()
+
+    fun ensureMediaResolved(fileId: String?, verifyWithHead: Boolean = false) {
         if (fileId.isNullOrBlank()) return
         val existing = _resolvedMedia.value[fileId]
         if (existing is MediaResolutionResult.Ready) return
+        if (!resolvingFileIds.add(fileId)) return
 
         viewModelScope.launch {
-            val res = mediaService.resolveStreamUrl(fileId = fileId, verifyWithHead = verifyWithHead)
-            _resolvedMedia.update { it + (fileId to res) }
+            try {
+                val res = mediaService.resolveStreamUrl(fileId = fileId, verifyWithHead = verifyWithHead)
+                _resolvedMedia.update { it + (fileId to res) }
+            } finally {
+                resolvingFileIds.remove(fileId)
+            }
         }
     }
 
     fun retryMediaResolution(fileId: String) {
+        resolvingFileIds.add(fileId)
         viewModelScope.launch {
-            _resolvedMedia.update { it - fileId }
-            val res = mediaService.resolveStreamUrl(fileId = fileId, verifyWithHead = true)
-            _resolvedMedia.update { it + (fileId to res) }
+            try {
+                _resolvedMedia.update { it - fileId }
+                val res = mediaService.resolveStreamUrl(fileId = fileId, verifyWithHead = false)
+                _resolvedMedia.update { it + (fileId to res) }
+            } finally {
+                resolvingFileIds.remove(fileId)
+            }
         }
     }
 
