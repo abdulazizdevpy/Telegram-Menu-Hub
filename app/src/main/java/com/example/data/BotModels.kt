@@ -32,6 +32,7 @@ data class BotPost(
     val fileSize: Long? = null,
     val performer: String? = null,
     val title: String? = null,
+    val durationSeconds: Long? = null,
     val emoji: String? = null,
     val timestamp: String = ""
 ) {
@@ -62,6 +63,7 @@ data class BotPost(
         fileSize?.let { map["file_size"] = it }
         performer?.let { map["performer"] = it }
         title?.let { map["title"] = it }
+        durationSeconds?.let { map["duration"] = it }
         emoji?.let { map["emoji"] = it }
         return map
     }
@@ -165,6 +167,7 @@ object BotTreeHelper {
             fileSize = (raw["file_size"] as? Number)?.toLong(),
             performer = raw["performer"] as? String,
             title = raw["title"] as? String,
+            durationSeconds = (raw["duration"] as? Number)?.toLong(),
             emoji = raw["emoji"] as? String,
             timestamp = (raw["timestamp"] as? String) ?: ""
         )

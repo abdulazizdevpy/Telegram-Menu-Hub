@@ -83,7 +83,9 @@ import com.example.media.TelegramMediaService
 import com.example.ui.AppStrings
 import com.example.ui.DownloadProgressState
 import com.example.ui.theme.MonoFontFamily
-import kotlin.math.abs
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -156,7 +158,10 @@ fun CloudAudioPlayerCard(
 ) {
     val context = LocalContext.current
     val fileId = post.fileId.orEmpty()
-    val readyUrl = (resolution as? MediaResolutionResult.Ready)?.streamUrl
+    val readyResult = resolution as? MediaResolutionResult.Ready
+    val readyUrl = readyResult?.streamUrl
+    val resolvedFileSize = post.fileSize ?: readyResult?.contentLength
+    val postDurationMs = (post.durationSeconds ?: 0L).coerceAtLeast(0L) * 1000L
 
     // Observe shared warm player engine states
     val playbackState by SharedAudioPlayerEngine.playbackState.collectAsStateWithLifecycle()
@@ -180,8 +185,8 @@ fun CloudAudioPlayerCard(
         }
     }
 
-    // Step 2: Preload opening 256 KB into shared SimpleCache on IO thread (zero ExoPlayer overhead)
-    LaunchedEffect(fileId, readyUrl) {
+    // Step 2: Preload opening 256 KB into shared SimpleCache + resolve duration & tags in advance
+    LaunchedEffect(fileId, readyUrl, postDurationMs, resolvedFileSize) {
         if (fileId.isNotEmpty() && !readyUrl.isNullOrBlank()) {
             val needsId3 = !isVoice && (post.title.isNullOrBlank() || post.performer.isNullOrBlank())
             SharedAudioPlayerEngine.preloadAudioHead(
@@ -189,7 +194,9 @@ fun CloudAudioPlayerCard(
                 mediaService = mediaService,
                 fileId = fileId,
                 streamUrl = readyUrl,
-                extractId3Metadata = needsId3
+                extractId3Metadata = needsId3,
+                knownDurationMs = postDurationMs,
+                knownFileSizeBytes = resolvedFileSize
             )
         }
     }
@@ -244,10 +251,11 @@ fun CloudAudioPlayerCard(
             ?: cachedMeta?.performer
     }
 
-    val durationMs = if (isActive && playbackState.durationMs > 0L) {
-        playbackState.durationMs
-    } else {
-        trackDurations[fileId] ?: 0L
+    val durationMs = when {
+        isActive && playbackState.durationMs > 0L -> playbackState.durationMs
+        (trackDurations[fileId] ?: 0L) > 0L -> trackDurations[fileId] ?: 0L
+        postDurationMs > 0L -> postDurationMs
+        else -> 0L
     }
     val livePositionMs = if (isActive) playbackState.positionMs else 0L
     val displayPositionMs = dragFraction?.let { frac ->
@@ -269,15 +277,6 @@ fun CloudAudioPlayerCard(
     val playerError = if (playbackState.errorFileId == fileId) playbackState.errorMessage else null
     val showPlaySpinner = pendingPlay || isBuffering
 
-    // Deterministic decorative waveform heights seeded by file_id
-    val waveformBars = remember(post.fileId) {
-        val seed = (post.fileId ?: post.displayTitle).hashCode()
-        List(34) { i ->
-            val h = abs(((seed * 31 + i * 17) xor (i * 13)) % 100)
-            0.22f + (h / 100f) * 0.78f
-        }
-    }
-
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -294,215 +293,275 @@ fun CloudAudioPlayerCard(
         tonalElevation = if (isActive) 3.dp else 1.dp
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
+            // 1. العنوان (Title)
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                FilledIconButton(
-                    onClick = {
-                        SharedAudioPlayerEngine.clearError(fileId)
-                        if (!readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
-                            if (!isPlaying) onPlayTracked()
-                            SharedAudioPlayerEngine.togglePlayPause(
-                                context = context,
-                                mediaService = mediaService,
-                                fileId = fileId,
-                                streamUrl = readyUrl,
-                                speed = playbackSpeed
-                            )
-                        } else {
-                            pendingPlay = true
-                            if (resolution == null) {
-                                onRequestResolve()
-                            } else {
-                                onRetryResolve()
-                            }
-                        }
-                    },
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    modifier = Modifier.testTag("audio_play_button_${fileId.take(8)}")
-                ) {
-                    if (showPlaySpinner) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (isPlaying) strings.pauseAudio else strings.playAudio
-                        )
-                    }
-                }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isVoice) Icons.Filled.Mic else Icons.Filled.MusicNote,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = audioTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (!audioPerformer.isNullOrBlank()) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = audioPerformer,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                if (isActive) {
-                    TextButton(
-                        onClick = {
-                            val next = when (playbackSpeed) {
-                                1.0f -> 1.25f
-                                1.25f -> 1.5f
-                                1.5f -> 2.0f
-                                else -> 1.0f
-                            }
-                            playbackSpeed = next
-                            SharedAudioPlayerEngine.setPlaybackSpeed(fileId, next)
-                        }
-                    ) {
-                        val speedLabel = if (playbackSpeed % 1f == 0f) {
-                            "${playbackSpeed.toInt()}x"
-                        } else {
-                            "${playbackSpeed}x"
-                        }
-                        Text(
-                            text = speedLabel,
-                            fontFamily = MonoFontFamily,
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    }
-                }
-
-                DownloadIconAction(
-                    downloadState = downloadState,
-                    strings = strings,
-                    onClick = onDownloadClick
+                Icon(
+                    imageVector = if (isVoice) Icons.Filled.Mic else Icons.Filled.MusicNote,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = audioTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
             }
 
-            Spacer(Modifier.height(12.dp))
+            // 2. المؤدي (Performer)
+            if (!audioPerformer.isNullOrBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = audioPerformer,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 26.dp)
+                )
+            }
 
-            // Interactive Waveform Scrubber (supports instant tap + smooth finger drag-to-seek)
+            Spacer(Modifier.height(10.dp))
+
+            // 3. شريط الصوت العادي (Standard horizontal audio seek bar + time labels)
             val activeColor = MaterialTheme.colorScheme.primary
             val bufferedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
-            val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.22f)
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(36.dp)
-                    .pointerInput(fileId, readyUrl, durationMs, playbackSpeed) {
-                        detectTapGestures { offset ->
-                            if (size.width > 0) {
-                                val fraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                if (!readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
-                                    SharedAudioPlayerEngine.seekToFraction(
-                                        context = context,
-                                        mediaService = mediaService,
-                                        fileId = fileId,
-                                        streamUrl = readyUrl,
-                                        fraction = fraction,
-                                        speed = playbackSpeed
-                                    )
-                                } else {
-                                    pendingPlay = true
-                                    onRequestResolve()
+            val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.24f)
+            val thumbHaloColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+            val isDragging = dragFraction != null
+
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(32.dp)
+                        .pointerInput(fileId, readyUrl, durationMs, playbackSpeed) {
+                            detectTapGestures { offset ->
+                                if (size.width > 0) {
+                                    val fraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                    if (!readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
+                                        SharedAudioPlayerEngine.seekToFraction(
+                                            context = context,
+                                            mediaService = mediaService,
+                                            fileId = fileId,
+                                            streamUrl = readyUrl,
+                                            fraction = fraction,
+                                            speed = playbackSpeed
+                                        )
+                                    } else {
+                                        pendingPlay = true
+                                        onRequestResolve()
+                                    }
                                 }
                             }
                         }
-                    }
-                    .pointerInput(fileId, readyUrl, durationMs, playbackSpeed) {
-                        detectHorizontalDragGestures(
-                            onDragStart = { offset ->
-                                if (size.width > 0 && durationMs > 0L) {
-                                    dragFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        .pointerInput(fileId, readyUrl, durationMs, playbackSpeed) {
+                            detectHorizontalDragGestures(
+                                onDragStart = { offset ->
+                                    if (size.width > 0 && durationMs > 0L) {
+                                        dragFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                    }
+                                },
+                                onDragCancel = { dragFraction = null },
+                                onDragEnd = {
+                                    val target = dragFraction
+                                    dragFraction = null
+                                    if (target != null && !readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
+                                        SharedAudioPlayerEngine.seekToFraction(
+                                            context = context,
+                                            mediaService = mediaService,
+                                            fileId = fileId,
+                                            streamUrl = readyUrl,
+                                            fraction = target,
+                                            speed = playbackSpeed
+                                        )
+                                    }
+                                },
+                                onHorizontalDrag = { change, _ ->
+                                    if (size.width > 0 && durationMs > 0L) {
+                                        change.consume()
+                                        dragFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                    }
                                 }
-                            },
-                            onDragCancel = { dragFraction = null },
-                            onDragEnd = {
-                                val target = dragFraction
-                                dragFraction = null
-                                if (target != null && !readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
-                                    SharedAudioPlayerEngine.seekToFraction(
-                                        context = context,
-                                        mediaService = mediaService,
-                                        fileId = fileId,
-                                        streamUrl = readyUrl,
-                                        fraction = target,
-                                        speed = playbackSpeed
-                                    )
-                                }
-                            },
-                            onHorizontalDrag = { change, _ ->
-                                if (size.width > 0 && durationMs > 0L) {
-                                    change.consume()
-                                    dragFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                }
-                            }
+                            )
+                        }
+                ) {
+                    val thumbRadius = (if (isDragging) 8.5.dp else 6.5.dp).toPx()
+                    val trackHeight = 4.dp.toPx()
+                    val trackStartX = thumbRadius
+                    val trackEndX = (size.width - thumbRadius).coerceAtLeast(trackStartX)
+                    val trackWidth = (trackEndX - trackStartX).coerceAtLeast(0f)
+                    val centerY = size.height / 2f
+                    val trackTop = centerY - trackHeight / 2f
+                    val corner = CornerRadius(trackHeight / 2f, trackHeight / 2f)
+
+                    // Full inactive track
+                    drawRoundRect(
+                        color = inactiveColor,
+                        topLeft = Offset(trackStartX, trackTop),
+                        size = Size(trackWidth, trackHeight),
+                        cornerRadius = corner
+                    )
+
+                    // Preloaded / buffered segment
+                    if (bufferedFraction > 0f) {
+                        drawRoundRect(
+                            color = bufferedColor,
+                            topLeft = Offset(trackStartX, trackTop),
+                            size = Size(trackWidth * bufferedFraction.coerceIn(0f, 1f), trackHeight),
+                            cornerRadius = corner
                         )
                     }
-            ) {
-                val barCount = waveformBars.size
-                val gap = 4.dp.toPx()
-                val barWidth = ((size.width - gap * (barCount - 1)) / barCount).coerceAtLeast(2.dp.toPx())
-                waveformBars.forEachIndexed { idx, amp ->
-                    val barHeight = (size.height * amp).coerceAtLeast(4.dp.toPx())
-                    val left = idx * (barWidth + gap)
-                    val top = (size.height - barHeight) / 2f
-                    val barFraction = idx.toFloat() / barCount.toFloat()
-                    val barColor = when {
-                        barFraction <= progress && progress > 0f -> activeColor
-                        barFraction <= bufferedFraction && bufferedFraction > 0f -> bufferedColor
-                        else -> inactiveColor
+
+                    // Active played segment
+                    val clampedProgress = progress.coerceIn(0f, 1f)
+                    if (clampedProgress > 0f) {
+                        drawRoundRect(
+                            color = activeColor,
+                            topLeft = Offset(trackStartX, trackTop),
+                            size = Size(trackWidth * clampedProgress, trackHeight),
+                            cornerRadius = corner
+                        )
                     }
-                    drawRoundRect(
-                        color = barColor,
-                        topLeft = Offset(left, top),
-                        size = Size(barWidth, barHeight),
-                        cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+
+                    // Thumb indicator
+                    val thumbX = trackStartX + trackWidth * clampedProgress
+                    if (isActive || isDragging) {
+                        drawCircle(
+                            color = thumbHaloColor,
+                            radius = thumbRadius + 4.dp.toPx(),
+                            center = Offset(thumbX, centerY)
+                        )
+                    }
+                    drawCircle(
+                        color = activeColor,
+                        radius = thumbRadius,
+                        center = Offset(thumbX, centerY)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = formatDurationMs(displayPositionMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = MonoFontFamily,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = if (durationMs > 0L) formatDurationMs(durationMs) else "--:--",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = MonoFontFamily,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
 
+            // 4. زر التشغيل وزر التحميل (Play button & Download button)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "${formatDurationMs(displayPositionMs)} / ${if (durationMs > 0L) formatDurationMs(durationMs) else "--:--"}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                post.fileSize?.let {
-                    Text(
-                        text = BotTreeHelper.formatFileSize(it),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledIconButton(
+                        onClick = {
+                            SharedAudioPlayerEngine.clearError(fileId)
+                            if (!readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
+                                if (!isPlaying) onPlayTracked()
+                                SharedAudioPlayerEngine.togglePlayPause(
+                                    context = context,
+                                    mediaService = mediaService,
+                                    fileId = fileId,
+                                    streamUrl = readyUrl,
+                                    speed = playbackSpeed
+                                )
+                            } else {
+                                pendingPlay = true
+                                if (resolution == null) {
+                                    onRequestResolve()
+                                } else {
+                                    onRetryResolve()
+                                }
+                            }
+                        },
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.testTag("audio_play_button_${fileId.take(8)}")
+                    ) {
+                        if (showPlaySpinner) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (isPlaying) strings.pauseAudio else strings.playAudio
+                            )
+                        }
+                    }
+
+                    if (isActive) {
+                        TextButton(
+                            onClick = {
+                                val next = when (playbackSpeed) {
+                                    1.0f -> 1.25f
+                                    1.25f -> 1.5f
+                                    1.5f -> 2.0f
+                                    else -> 1.0f
+                                }
+                                playbackSpeed = next
+                                SharedAudioPlayerEngine.setPlaybackSpeed(fileId, next)
+                            }
+                        ) {
+                            val speedLabel = if (playbackSpeed % 1f == 0f) {
+                                "${playbackSpeed.toInt()}x"
+                            } else {
+                                "${playbackSpeed}x"
+                            }
+                            Text(
+                                text = speedLabel,
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    resolvedFileSize?.let {
+                        Text(
+                            text = BotTreeHelper.formatFileSize(it),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    DownloadIconAction(
+                        downloadState = downloadState,
+                        strings = strings,
+                        onClick = onDownloadClick
                     )
                 }
             }
@@ -921,7 +980,12 @@ fun MediaErrorBannerIfNeeded(
 
 private fun formatDurationMs(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
-    val mins = totalSec / 60L
+    val hours = totalSec / 3600L
+    val mins = (totalSec % 3600L) / 60L
     val secs = totalSec % 60L
-    return String.format("%d:%02d", mins, secs)
+    return if (hours > 0L) {
+        String.format("%d:%02d:%02d", hours, mins, secs)
+    } else {
+        String.format("%d:%02d", mins, secs)
+    }
 }

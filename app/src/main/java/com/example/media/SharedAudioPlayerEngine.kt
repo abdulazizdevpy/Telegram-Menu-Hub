@@ -1,6 +1,7 @@
 package com.example.media
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -216,25 +217,35 @@ object SharedAudioPlayerEngine {
 
     /**
      * Preloads the opening 256 KB of an audio file into the shared LRU disk cache in the background
-     * without allocating an ExoPlayer. Also parses ID3v2 title/performer if needed.
+     * without allocating an ExoPlayer. Also resolves duration (for pre-play display) and ID3/tag
+     * metadata if not already provided by Firestore.
      */
     fun preloadAudioHead(
         context: Context,
         mediaService: TelegramMediaService,
         fileId: String,
         streamUrl: String,
-        extractId3Metadata: Boolean
+        extractId3Metadata: Boolean,
+        knownDurationMs: Long = 0L,
+        knownFileSizeBytes: Long? = null
     ) {
         if (fileId.isBlank() || streamUrl.isBlank()) return
+        if (knownDurationMs > 0L && _trackDurations.value[fileId] == null) {
+            _trackDurations.update { it + (fileId to knownDurationMs) }
+        }
+
         val factory = ensureCacheFactory(context, mediaService)
         val cache = simpleCache ?: return
 
-        // Fast-path: already cached on disk
-        if (cache.getCachedBytes(fileId, 0L, PRELOAD_HEAD_BYTES) >= MIN_CACHED_HEAD_BYTES) {
+        val alreadyCached = cache.getCachedBytes(fileId, 0L, PRELOAD_HEAD_BYTES) >= MIN_CACHED_HEAD_BYTES
+        val needsDuration = knownDurationMs <= 0L && (_trackDurations.value[fileId] ?: 0L) <= 0L
+        val needsMetadata = extractId3Metadata && _trackMetadata.value[fileId] == null
+
+        if (alreadyCached) {
             if (fileId !in _preloadedFileIds.value) {
                 _preloadedFileIds.update { it + fileId }
             }
-            return
+            if (!needsDuration && !needsMetadata) return
         }
 
         if (!activePreloads.add(fileId)) return
@@ -255,10 +266,52 @@ object SharedAudioPlayerEngine {
                     if (cache.getCachedBytes(fileId, 0L, PRELOAD_HEAD_BYTES) > 0L) {
                         _preloadedFileIds.update { it + fileId }
                     }
-                    if (extractId3Metadata && _trackMetadata.value[fileId] == null) {
-                        readCachedId3Metadata(factory, fileId, streamUrl)?.let { meta ->
-                            if (meta.title != null || meta.performer != null) {
-                                _trackMetadata.update { it + (fileId to meta) }
+
+                    // 1. Fast zero-network probe from cached opening bytes (ID3v2 + MP3 duration)
+                    val cachedBytes = if (needsDuration || needsMetadata) {
+                        readCachedHeadBytes(factory, fileId, streamUrl)
+                    } else {
+                        null
+                    }
+
+                    var resolvedDurationMs = _trackDurations.value[fileId] ?: knownDurationMs
+                    if (cachedBytes != null) {
+                        if (needsMetadata) {
+                            parseId3v2(cachedBytes.first, cachedBytes.second)?.let { meta ->
+                                if (meta.title != null || meta.performer != null) {
+                                    _trackMetadata.update { it + (fileId to meta) }
+                                }
+                            }
+                        }
+                        if (resolvedDurationMs <= 0L) {
+                            val mp3Dur = parseMp3DurationMs(
+                                bytes = cachedBytes.first,
+                                length = cachedBytes.second,
+                                totalFileBytes = knownFileSizeBytes
+                            )
+                            if (mp3Dur != null && mp3Dur > 0L) {
+                                resolvedDurationMs = mp3Dur
+                                _trackDurations.update { it + (fileId to mp3Dur) }
+                            }
+                        }
+                    }
+
+                    // 2. Fallback via MediaMetadataRetriever for OGG/Opus, M4A, WAV, or VBR without Xing
+                    val stillNeedsDuration = resolvedDurationMs <= 0L
+                    val stillNeedsMeta = extractId3Metadata && _trackMetadata.value[fileId] == null
+                    if (stillNeedsDuration || stillNeedsMeta) {
+                        probeViaMetadataRetriever(streamUrl)?.let { probed ->
+                            if (stillNeedsDuration && probed.durationMs > 0L) {
+                                _trackDurations.update { it + (fileId to probed.durationMs) }
+                            }
+                            if (stillNeedsMeta && (probed.title != null || probed.performer != null)) {
+                                _trackMetadata.update { map ->
+                                    val prev = map[fileId]
+                                    map + (fileId to AudioTrackMetadata(
+                                        title = probed.title ?: prev?.title,
+                                        performer = probed.performer ?: prev?.performer
+                                    ))
+                                }
                             }
                         }
                     }
@@ -428,15 +481,43 @@ object SharedAudioPlayerEngine {
         }
     }
 
+    private data class ProbedAudioInfo(
+        val durationMs: Long,
+        val title: String?,
+        val performer: String?
+    )
+
+    private fun probeViaMetadataRetriever(streamUrl: String): ProbedAudioInfo? {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(streamUrl, emptyMap())
+            val durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            val title = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            val artist = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                ?: mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST))
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            if (durMs > 0L || title != null || artist != null) {
+                ProbedAudioInfo(durMs, title, artist)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
     /**
-     * Lightweight, zero-MediaCodec ID3v2 header parser (TIT2 title / TPE1 performer) that reads only
-     * already-cached local bytes from SimpleCache so missing Firestore tags appear immediately.
+     * Reads up to 64 KB of already-cached local bytes from SimpleCache without touching the network.
      */
-    private fun readCachedId3Metadata(
+    private fun readCachedHeadBytes(
         factory: CacheDataSource.Factory,
         fileId: String,
         streamUrl: String
-    ): AudioTrackMetadata? {
+    ): Pair<ByteArray, Int>? {
         return try {
             val ds = factory.createDataSource()
             val headerSpec = DataSpec.Builder()
@@ -457,10 +538,100 @@ object SharedAudioPlayerEngine {
             } finally {
                 ds.close()
             }
-            parseId3v2(buf, total)
+            if (total > 0) buf to total else null
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * Fast, zero-network MP3 duration parser (supports ID3v2 offset + Xing/Info VBR header or CBR bitrate).
+     */
+    private fun parseMp3DurationMs(
+        bytes: ByteArray,
+        length: Int,
+        totalFileBytes: Long?
+    ): Long? {
+        if (length < 16) return null
+        var start = 0
+        if (bytes[0] == 'I'.code.toByte() && bytes[1] == 'D'.code.toByte() && bytes[2] == '3'.code.toByte()) {
+            val tagSize = ((bytes[6].toInt() and 0x7F) shl 21) or
+                ((bytes[7].toInt() and 0x7F) shl 14) or
+                ((bytes[8].toInt() and 0x7F) shl 7) or
+                (bytes[9].toInt() and 0x7F)
+            start = 10 + tagSize
+        }
+        if (start + 4 >= length) return null
+
+        val bitratesMpeg1L3 = intArrayOf(0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+        val bitratesMpeg2L3 = intArrayOf(0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+        val sampleRatesMpeg1 = intArrayOf(44100, 48000, 32000, 0)
+        val sampleRatesMpeg2 = intArrayOf(22050, 24000, 16000, 0)
+        val sampleRatesMpeg25 = intArrayOf(11025, 12000, 8000, 0)
+
+        val scanEnd = (start + 4096).coerceAtMost(length - 4)
+        var pos = start
+        while (pos < scanEnd) {
+            val b0 = bytes[pos].toInt() and 0xFF
+            val b1 = bytes[pos + 1].toInt() and 0xFF
+            if (b0 == 0xFF && (b1 and 0xE0) == 0xE0) {
+                val versionBits = (b1 shr 3) and 0x03
+                val layerBits = (b1 shr 1) and 0x03
+                if (versionBits != 1 && layerBits == 1) { // Layer III (MP3)
+                    val b2 = bytes[pos + 2].toInt() and 0xFF
+                    val b3 = bytes[pos + 3].toInt() and 0xFF
+                    val bitrateIdx = (b2 shr 4) and 0x0F
+                    val sampleIdx = (b2 shr 2) and 0x03
+                    val channelMode = (b3 shr 6) and 0x03
+                    val isMpeg1 = versionBits == 3
+                    val bitrateKbps = if (isMpeg1) bitratesMpeg1L3[bitrateIdx] else bitratesMpeg2L3[bitrateIdx]
+                    val sampleRate = when (versionBits) {
+                        3 -> sampleRatesMpeg1[sampleIdx]
+                        2 -> sampleRatesMpeg2[sampleIdx]
+                        0 -> sampleRatesMpeg25[sampleIdx]
+                        else -> 0
+                    }
+                    if (bitrateKbps > 0 && sampleRate > 0) {
+                        val samplesPerFrame = if (isMpeg1) 1152 else 576
+                        // Check Xing / Info VBR frame count header first
+                        val sideInfoLen = if (isMpeg1) {
+                            if (channelMode == 3) 17 else 32
+                        } else {
+                            if (channelMode == 3) 9 else 17
+                        }
+                        val xingPos = pos + 4 + sideInfoLen
+                        if (xingPos + 12 <= length) {
+                            val tag = String(bytes, xingPos, 4, Charsets.ISO_8859_1)
+                            if (tag == "Xing" || tag == "Info") {
+                                val flags = ((bytes[xingPos + 4].toInt() and 0xFF) shl 24) or
+                                    ((bytes[xingPos + 5].toInt() and 0xFF) shl 16) or
+                                    ((bytes[xingPos + 6].toInt() and 0xFF) shl 8) or
+                                    (bytes[xingPos + 7].toInt() and 0xFF)
+                                if ((flags and 0x01) != 0) {
+                                    val frames = ((bytes[xingPos + 8].toInt() and 0xFF).toLong() shl 24) or
+                                        ((bytes[xingPos + 9].toInt() and 0xFF).toLong() shl 16) or
+                                        ((bytes[xingPos + 10].toInt() and 0xFF).toLong() shl 8) or
+                                        (bytes[xingPos + 11].toInt() and 0xFF).toLong()
+                                    if (frames > 0L) {
+                                        return (frames * samplesPerFrame * 1000L) / sampleRate
+                                    }
+                                }
+                            }
+                        }
+                        // Fall back to CBR calculation using exact Telegram file_size
+                        if (totalFileBytes != null && totalFileBytes > pos) {
+                            val audioBytes = totalFileBytes - pos
+                            val durationMs = (audioBytes * 8L) / bitrateKbps
+                            if (durationMs in 500L..86_400_000L) {
+                                return durationMs
+                            }
+                        }
+                    }
+                }
+            }
+            pos++
+        }
+        return null
     }
 
     private fun parseId3v2(bytes: ByteArray, length: Int): AudioTrackMetadata? {

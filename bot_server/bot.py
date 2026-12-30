@@ -469,11 +469,18 @@ async def create_post_data_with_any_file(message):
             post_data["caption"] = message.caption or ""
             post_data["performer"] = message.audio.performer
             post_data["title"] = message.audio.title
+            post_data["duration"] = message.audio.duration
+            post_data["file_name"] = message.audio.file_name
+            post_data["file_size"] = message.audio.file_size
+            post_data["mime_type"] = message.audio.mime_type
             return post_data
         elif message.voice:
             post_data["type"] = "voice"
             post_data["file_id"] = message.voice.file_id
             post_data["caption"] = message.caption or ""
+            post_data["duration"] = message.voice.duration
+            post_data["file_size"] = message.voice.file_size
+            post_data["mime_type"] = message.voice.mime_type
             return post_data
         elif message.sticker:
             post_data["type"] = "sticker"
