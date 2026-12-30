@@ -3,9 +3,11 @@ package com.example.ui.components
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,7 +48,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -66,51 +67,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
-import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import com.example.data.BotPost
 import com.example.data.BotTreeHelper
 import com.example.media.MediaResolutionResult
+import com.example.media.SharedAudioPlayerEngine
 import com.example.media.TelegramMediaService
 import com.example.ui.AppStrings
 import com.example.ui.DownloadProgressState
 import com.example.ui.theme.MonoFontFamily
-import kotlinx.coroutines.delay
 import kotlin.math.abs
-
-/**
- * Ensures only one cloud audio/voice player plays at a time.
- */
-private object ActiveAudioCoordinator {
-    private var activePlayer: ExoPlayer? = null
-
-    fun onPlayerStarting(player: ExoPlayer) {
-        val previous = activePlayer
-        if (previous != null && previous !== player) {
-            runCatching {
-                if (previous.isPlaying || previous.playWhenReady) {
-                    previous.pause()
-                }
-            }
-        }
-        activePlayer = player
-    }
-
-    fun onPlayerReleased(player: ExoPlayer) {
-        if (activePlayer === player) {
-            activePlayer = null
-        }
-    }
-}
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -120,7 +93,6 @@ private fun rememberStreamingExoPlayer(
     autoPlay: Boolean = false,
     muted: Boolean = false,
     loop: Boolean = false,
-    fastStartBuffer: Boolean = false,
     onPlayStarted: () -> Unit = {}
 ): ExoPlayer? {
     val context = LocalContext.current
@@ -129,27 +101,16 @@ private fun rememberStreamingExoPlayer(
     val player = remember(streamUrl) {
         val dataSourceFactory = OkHttpDataSource.Factory(mediaService.streamingOkHttpClient)
             .setDefaultRequestProperties(mapOf("Cache-Control" to "public, max-age=3600"))
-        val builder = ExoPlayer.Builder(context)
+        ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-        if (fastStartBuffer) {
-            val loadControl = DefaultLoadControl.Builder()
-                .setBufferDurationsMs(
-                    /* minBufferMs = */ 15_000,
-                    /* maxBufferMs = */ 30_000,
-                    /* bufferForPlaybackMs = */ 400,
-                    /* bufferForPlaybackAfterRebufferMs = */ 1_000
-                )
-                .setBackBuffer(5_000, true)
-                .build()
-            builder.setLoadControl(loadControl)
-        }
-        builder.build().apply {
-            setMediaItem(MediaItem.fromUri(streamUrl))
-            volume = if (muted) 0f else 1f
-            repeatMode = if (loop) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
-            playWhenReady = autoPlay
-            prepare()
-        }
+            .build()
+            .apply {
+                setMediaItem(MediaItem.fromUri(streamUrl))
+                volume = if (muted) 0f else 1f
+                repeatMode = if (loop) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
+                playWhenReady = autoPlay
+                prepare()
+            }
     }
 
     var tracked by remember(streamUrl) { mutableStateOf(false) }
@@ -165,7 +126,6 @@ private fun rememberStreamingExoPlayer(
         }
         player.addListener(listener)
         onDispose {
-            ActiveAudioCoordinator.onPlayerReleased(player)
             player.removeListener(listener)
             player.release()
         }
@@ -174,11 +134,12 @@ private fun rememberStreamingExoPlayer(
 }
 
 /**
- * Cloud-streamed Audio / Voice player that automatically resolves and pre-buffers the beginning
- * of the audio file so playback starts immediately on tap, displays exact file title & performer
- * (from Telegram metadata or embedded ID3 tags), supports waveform Range seeking and download.
+ * High-responsiveness Audio / Voice player backed by SharedAudioPlayerEngine:
+ * - Preloads the opening 256 KB directly into a shared 120 MB disk LRU cache in the background
+ * - Reuses a single warm ExoPlayer for near-instant playback startup and seamless track switching
+ * - Displays exact file title & performer (Telegram metadata or cached ID3v2 tags)
+ * - Supports both tap-to-seek and smooth horizontal drag-to-seek on the waveform scrubber
  */
-@OptIn(UnstableApi::class)
 @Composable
 fun CloudAudioPlayerCard(
     post: BotPost,
@@ -193,124 +154,85 @@ fun CloudAudioPlayerCard(
     onDownloadClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Automatically resolve and prepare audio as soon as the card enters the viewport
-    LaunchedEffect(post.fileId) {
-        onRequestResolve()
-    }
-
+    val context = LocalContext.current
+    val fileId = post.fileId.orEmpty()
     val readyUrl = (resolution as? MediaResolutionResult.Ready)?.streamUrl
 
-    val exoPlayer = rememberStreamingExoPlayer(
-        mediaService = mediaService,
-        streamUrl = readyUrl,
-        autoPlay = false,
-        fastStartBuffer = true,
-        onPlayStarted = onPlayTracked
-    )
+    // Observe shared warm player engine states
+    val playbackState by SharedAudioPlayerEngine.playbackState.collectAsStateWithLifecycle()
+    val preloadedIds by SharedAudioPlayerEngine.preloadedFileIds.collectAsStateWithLifecycle()
+    val trackDurations by SharedAudioPlayerEngine.trackDurations.collectAsStateWithLifecycle()
+    val trackMetadata by SharedAudioPlayerEngine.trackMetadata.collectAsStateWithLifecycle()
 
-    var pendingPlay by remember(post.fileId) { mutableStateOf(false) }
-    var playRequested by remember(post.fileId) { mutableStateOf(false) }
-    var isPlaying by remember(post.fileId) { mutableStateOf(false) }
-    var isBuffering by remember(post.fileId) { mutableStateOf(false) }
-    var positionMs by remember(post.fileId) { mutableLongStateOf(0L) }
-    var durationMs by remember(post.fileId) { mutableLongStateOf(0L) }
-    var bufferedFraction by remember(post.fileId) { mutableFloatStateOf(0f) }
-    var playbackSpeed by remember(post.fileId) { mutableFloatStateOf(1.0f) }
-    var playerError by remember(post.fileId) { mutableStateOf<String?>(null) }
-    var hasAutoRetried by remember(post.fileId) { mutableStateOf(false) }
-    var embeddedTitle by remember(post.fileId) { mutableStateOf<String?>(null) }
-    var embeddedPerformer by remember(post.fileId) { mutableStateOf<String?>(null) }
+    val isActive = fileId.isNotEmpty() && playbackState.activeFileId == fileId
+    val isPlaying = isActive && playbackState.isPlaying
+    val isBuffering = isActive && playbackState.isBuffering
+    val isPreloaded = fileId in preloadedIds
 
-    // If the user tapped Play while the URL was still resolving, begin immediately once ready
-    LaunchedEffect(exoPlayer, pendingPlay) {
-        if (exoPlayer != null && pendingPlay) {
-            pendingPlay = false
-            playRequested = true
-            ActiveAudioCoordinator.onPlayerStarting(exoPlayer)
-            exoPlayer.play()
+    var pendingPlay by remember(fileId) { mutableStateOf(false) }
+    var playbackSpeed by remember(fileId) { mutableFloatStateOf(1.0f) }
+    var dragFraction by remember(fileId) { mutableStateOf<Float?>(null) }
+
+    // Step 1: Resolve Telegram CDN URL as soon as card enters viewport
+    LaunchedEffect(fileId) {
+        if (fileId.isNotEmpty()) {
+            onRequestResolve()
         }
     }
 
-    // Cancel pending play if resolution failed so the button stops spinning
+    // Step 2: Preload opening 256 KB into shared SimpleCache on IO thread (zero ExoPlayer overhead)
+    LaunchedEffect(fileId, readyUrl) {
+        if (fileId.isNotEmpty() && !readyUrl.isNullOrBlank()) {
+            val needsId3 = !isVoice && (post.title.isNullOrBlank() || post.performer.isNullOrBlank())
+            SharedAudioPlayerEngine.preloadAudioHead(
+                context = context,
+                mediaService = mediaService,
+                fileId = fileId,
+                streamUrl = readyUrl,
+                extractId3Metadata = needsId3
+            )
+        }
+    }
+
+    // Step 3: If the user tapped Play while the URL was still resolving, start immediately once ready
+    LaunchedEffect(readyUrl, pendingPlay) {
+        if (pendingPlay && !readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
+            pendingPlay = false
+            onPlayTracked()
+            SharedAudioPlayerEngine.togglePlayPause(
+                context = context,
+                mediaService = mediaService,
+                fileId = fileId,
+                streamUrl = readyUrl,
+                speed = playbackSpeed
+            )
+        }
+    }
+
+    // Cancel pending play if resolution failed
     LaunchedEffect(resolution) {
         if (resolution != null && resolution !is MediaResolutionResult.Ready) {
             pendingPlay = false
-            playRequested = false
         }
     }
 
-    LaunchedEffect(exoPlayer) {
-        if (exoPlayer == null) return@LaunchedEffect
-
-        fun updateFromMetadata(metadata: MediaMetadata) {
-            val metaTitle = metadata.title?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-            val metaArtist = (metadata.artist ?: metadata.albumArtist)
-                ?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-            if (metaTitle != null) embeddedTitle = metaTitle
-            if (metaArtist != null) embeddedPerformer = metaArtist
-        }
-
-        updateFromMetadata(exoPlayer.mediaMetadata)
-
-        val listener = object : Player.Listener {
-            override fun onPlaybackStateChanged(state: Int) {
-                isBuffering = state == Player.STATE_BUFFERING
-                if (state == Player.STATE_READY) {
-                    durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                    playerError = null
-                } else if (state == Player.STATE_ENDED) {
-                    playRequested = false
-                }
-            }
-
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
-                if (!playing && !exoPlayer.playWhenReady) {
-                    playRequested = false
-                }
-            }
-
-            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
-                updateFromMetadata(mediaMetadata)
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-                if ((httpCode == 404 || httpCode == 410) && !hasAutoRetried) {
-                    hasAutoRetried = true
-                    onRetryResolve()
-                } else {
-                    playRequested = false
-                    playerError = error.localizedMessage ?: "Streaming error"
-                }
-            }
-        }
-        exoPlayer.addListener(listener)
-        try {
-            while (true) {
-                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                if (exoPlayer.duration > 0L) {
-                    durationMs = exoPlayer.duration
-                    bufferedFraction = (exoPlayer.bufferedPosition.toFloat() / durationMs.toFloat())
-                        .coerceIn(0f, 1f)
-                } else {
-                    bufferedFraction = (exoPlayer.bufferedPercentage / 100f).coerceIn(0f, 1f)
-                }
-                delay(200L)
-            }
-        } finally {
-            exoPlayer.removeListener(listener)
+    // Auto-refresh expired Telegram CDN URL (HTTP 404/410) once
+    LaunchedEffect(playbackState.expiredFileId) {
+        if (fileId.isNotEmpty() && playbackState.expiredFileId == fileId) {
+            SharedAudioPlayerEngine.clearExpiredSignal(fileId)
+            pendingPlay = true
+            onRetryResolve()
         }
     }
 
-    // Audio title & performer as present in the audio file (Telegram metadata or embedded ID3 tags)
+    val cachedMeta = trackMetadata[fileId]
     val audioTitle = if (isVoice) {
         post.title?.trim()?.takeIf { it.isNotEmpty() }
             ?: post.caption?.trim()?.takeIf { it.isNotEmpty() }
             ?: strings.voiceMessage
     } else {
         post.title?.trim()?.takeIf { it.isNotEmpty() }
-            ?: embeddedTitle
+            ?: cachedMeta?.title
             ?: post.fileName?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() }
             ?: strings.audioLabel
     }
@@ -319,20 +241,42 @@ fun CloudAudioPlayerCard(
         post.performer?.trim()?.takeIf { it.isNotEmpty() }
     } else {
         post.performer?.trim()?.takeIf { it.isNotEmpty() }
-            ?: embeddedPerformer
+            ?: cachedMeta?.performer
     }
+
+    val durationMs = if (isActive && playbackState.durationMs > 0L) {
+        playbackState.durationMs
+    } else {
+        trackDurations[fileId] ?: 0L
+    }
+    val livePositionMs = if (isActive) playbackState.positionMs else 0L
+    val displayPositionMs = dragFraction?.let { frac ->
+        if (durationMs > 0L) (frac * durationMs).toLong() else 0L
+    } ?: livePositionMs
+
+    val progress = dragFraction ?: if (durationMs > 0L) {
+        (livePositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    val bufferedFraction = when {
+        isActive -> playbackState.bufferedFraction
+        isPreloaded -> 0.18f
+        else -> 0f
+    }
+
+    val playerError = if (playbackState.errorFileId == fileId) playbackState.errorMessage else null
+    val showPlaySpinner = pendingPlay || isBuffering
 
     // Deterministic decorative waveform heights seeded by file_id
     val waveformBars = remember(post.fileId) {
         val seed = (post.fileId ?: post.displayTitle).hashCode()
-        List(32) { i ->
+        List(34) { i ->
             val h = abs(((seed * 31 + i * 17) xor (i * 13)) % 100)
             0.22f + (h / 100f) * 0.78f
         }
     }
-
-    val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-    val showPlaySpinner = pendingPlay || (playRequested && isBuffering)
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -342,7 +286,12 @@ fun CloudAudioPlayerCard(
         } else {
             MaterialTheme.colorScheme.surfaceContainer
         },
-        tonalElevation = 1.dp
+        border = if (isActive) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+        } else {
+            null
+        },
+        tonalElevation = if (isActive) 3.dp else 1.dp
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
@@ -351,25 +300,18 @@ fun CloudAudioPlayerCard(
             ) {
                 FilledIconButton(
                     onClick = {
-                        playerError = null
-                        if (exoPlayer != null) {
-                            if (exoPlayer.isPlaying) {
-                                playRequested = false
-                                exoPlayer.pause()
-                            } else {
-                                if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                                    exoPlayer.seekTo(0L)
-                                }
-                                if (exoPlayer.playbackState == Player.STATE_IDLE) {
-                                    exoPlayer.prepare()
-                                }
-                                playRequested = true
-                                ActiveAudioCoordinator.onPlayerStarting(exoPlayer)
-                                exoPlayer.play()
-                            }
+                        SharedAudioPlayerEngine.clearError(fileId)
+                        if (!readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
+                            if (!isPlaying) onPlayTracked()
+                            SharedAudioPlayerEngine.togglePlayPause(
+                                context = context,
+                                mediaService = mediaService,
+                                fileId = fileId,
+                                streamUrl = readyUrl,
+                                speed = playbackSpeed
+                            )
                         } else {
                             pendingPlay = true
-                            playRequested = true
                             if (resolution == null) {
                                 onRequestResolve()
                             } else {
@@ -381,7 +323,7 @@ fun CloudAudioPlayerCard(
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary
                     ),
-                    modifier = Modifier.testTag("audio_play_button_${post.fileId.orEmpty().take(8)}")
+                    modifier = Modifier.testTag("audio_play_button_${fileId.take(8)}")
                 ) {
                     if (showPlaySpinner) {
                         CircularProgressIndicator(
@@ -428,20 +370,26 @@ fun CloudAudioPlayerCard(
                     }
                 }
 
-                if (isVoice && exoPlayer != null) {
+                if (isActive) {
                     TextButton(
                         onClick = {
                             val next = when (playbackSpeed) {
-                                1.0f -> 1.5f
+                                1.0f -> 1.25f
+                                1.25f -> 1.5f
                                 1.5f -> 2.0f
                                 else -> 1.0f
                             }
                             playbackSpeed = next
-                            exoPlayer.setPlaybackSpeed(next)
+                            SharedAudioPlayerEngine.setPlaybackSpeed(fileId, next)
                         }
                     ) {
+                        val speedLabel = if (playbackSpeed % 1f == 0f) {
+                            "${playbackSpeed.toInt()}x"
+                        } else {
+                            "${playbackSpeed}x"
+                        }
                         Text(
-                            text = "${playbackSpeed}x",
+                            text = speedLabel,
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelSmall
                         )
@@ -457,25 +405,63 @@ fun CloudAudioPlayerCard(
 
             Spacer(Modifier.height(12.dp))
 
-            // Interactive Waveform Scrubber (shows pre-buffered segment + playback progress)
+            // Interactive Waveform Scrubber (supports instant tap + smooth finger drag-to-seek)
             val activeColor = MaterialTheme.colorScheme.primary
             val bufferedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
             val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.22f)
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(34.dp)
-                    .pointerInput(exoPlayer, durationMs) {
+                    .height(36.dp)
+                    .pointerInput(fileId, readyUrl, durationMs, playbackSpeed) {
                         detectTapGestures { offset ->
-                            if (exoPlayer != null && durationMs > 0L && size.width > 0) {
+                            if (size.width > 0) {
                                 val fraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                exoPlayer.seekTo((fraction * durationMs).toLong())
-                            } else {
-                                pendingPlay = true
-                                playRequested = true
-                                onRequestResolve()
+                                if (!readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
+                                    SharedAudioPlayerEngine.seekToFraction(
+                                        context = context,
+                                        mediaService = mediaService,
+                                        fileId = fileId,
+                                        streamUrl = readyUrl,
+                                        fraction = fraction,
+                                        speed = playbackSpeed
+                                    )
+                                } else {
+                                    pendingPlay = true
+                                    onRequestResolve()
+                                }
                             }
                         }
+                    }
+                    .pointerInput(fileId, readyUrl, durationMs, playbackSpeed) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { offset ->
+                                if (size.width > 0 && durationMs > 0L) {
+                                    dragFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                }
+                            },
+                            onDragCancel = { dragFraction = null },
+                            onDragEnd = {
+                                val target = dragFraction
+                                dragFraction = null
+                                if (target != null && !readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
+                                    SharedAudioPlayerEngine.seekToFraction(
+                                        context = context,
+                                        mediaService = mediaService,
+                                        fileId = fileId,
+                                        streamUrl = readyUrl,
+                                        fraction = target,
+                                        speed = playbackSpeed
+                                    )
+                                }
+                            },
+                            onHorizontalDrag = { change, _ ->
+                                if (size.width > 0 && durationMs > 0L) {
+                                    change.consume()
+                                    dragFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                }
+                            }
+                        )
                     }
             ) {
                 val barCount = waveformBars.size
@@ -508,7 +494,7 @@ fun CloudAudioPlayerCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${formatDurationMs(positionMs)} / ${if (durationMs > 0L) formatDurationMs(durationMs) else "--:--"}",
+                    text = "${formatDurationMs(displayPositionMs)} / ${if (durationMs > 0L) formatDurationMs(durationMs) else "--:--"}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -526,8 +512,7 @@ fun CloudAudioPlayerCard(
                 playerError = playerError,
                 strings = strings,
                 onRetry = {
-                    playerError = null
-                    hasAutoRetried = false
+                    SharedAudioPlayerEngine.clearError(fileId)
                     onRetryResolve()
                 }
             )

@@ -10,6 +10,8 @@ import com.example.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -51,10 +53,10 @@ sealed class DownloadResult {
  * How Telegram cloud streaming works without downloading full files up front:
  * 1. Calls Telegram Bot API `getFile(file_id)` to retrieve the temporary `file_path`.
  * 2. Caches `file_id -> file_path` in memory for 50 minutes (Telegram expires `file_path` after 60 min).
- * 3. Validates availability with a lightweight HTTP HEAD request. If Telegram responds 404,
+ * 3. Validates availability with a lightweight HTTP HEAD request when requested. If Telegram responds 404,
  *    the cache entry is invalidated and `getFile` is retried once; a second 404 surfaces HTTP 410 Gone.
  * 4. Passes the direct CDN URL (`https://api.telegram.org/file/bot<BOT_TOKEN>/<file_path>`)
- *    into Media3 ExoPlayer's `OkHttpDataSource`, which issues HTTP `Range: bytes=...` requests
+ *    into Media3 ExoPlayer's cached `OkHttpDataSource`, which issues HTTP `Range: bytes=...` requests
  *    (HTTP 206 Partial Content) so audio/video playback starts immediately and seeking jumps cleanly.
  * 5. Never logs `BOT_TOKEN` or token-bearing URLs.
  */
@@ -69,10 +71,19 @@ class TelegramMediaService(
         val expiresAtMillis: Long
     )
 
-    // Dedicated OkHttpClient with zero URL/header logging so BOT_TOKEN is never printed to logcat.
+    // Dedicated OkHttpClient with persistent HTTP/2 connection pooling, raised per-host concurrency,
+    // and zero URL/header logging so BOT_TOKEN is never printed to logcat.
     val streamingOkHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 12
+            }
+        )
+        .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .build()
 
@@ -107,11 +118,11 @@ class TelegramMediaService(
 
     /**
      * Resolves a Telegram `file_id` into a Range-capable streaming URL.
-     * Supports HEAD verification and automatic single 404 retry -> 410 Gone.
+     * Returns immediately from the 50-minute memory cache without burning rate limit quota.
      */
     suspend fun resolveStreamUrl(
         fileId: String,
-        verifyWithHead: Boolean = true
+        verifyWithHead: Boolean = false
     ): MediaResolutionResult = withContext(Dispatchers.IO) {
         if (!hasValidBotToken()) {
             return@withContext MediaResolutionResult.MissingToken
@@ -119,14 +130,25 @@ class TelegramMediaService(
         if (fileId.isBlank()) {
             return@withContext MediaResolutionResult.Error("Missing Telegram file_id")
         }
-        if (!checkAndRecordRateLimit()) {
+
+        val token = botTokenProvider().trim()
+        val now = System.currentTimeMillis()
+        val cached = filePathCache[fileId]?.takeIf { it.expiresAtMillis > now }
+        if (cached != null && !verifyWithHead) {
+            return@withContext MediaResolutionResult.Ready(
+                streamUrl = buildCdnUrl(token, cached.filePath),
+                filePath = cached.filePath,
+                contentLength = cached.fileSize,
+                supportsRange = true
+            )
+        }
+
+        if (cached == null && !checkAndRecordRateLimit()) {
             return@withContext MediaResolutionResult.RateLimited
         }
 
-        val token = botTokenProvider().trim()
-
         // Attempt 1: Use valid 50-min cached file_path or fetch fresh via getFile
-        val firstPath = getOrFetchFilePath(token, fileId, forceRefresh = false)
+        val firstPath = cached ?: getOrFetchFilePath(token, fileId, forceRefresh = false)
             ?: return@withContext MediaResolutionResult.Gone410
 
         val firstUrl = buildCdnUrl(token, firstPath.filePath)
