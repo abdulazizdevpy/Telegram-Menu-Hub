@@ -20,7 +20,10 @@ data class AppPreferences(
     val darkTheme: Boolean = true,
     val arabicLocale: Boolean = true,
     val dismissedUpdateRelease: Int = 0,
-    val handledUpdateRelease: Int = 0
+    val handledUpdateRelease: Int = 0,
+    val reduceMotion: Boolean = false,
+    val hapticFeedback: Boolean = true,
+    val favoritePostKeys: Set<String> = emptySet()
 ) {
     val lastAcknowledgedRelease: Int
         get() = maxOf(dismissedUpdateRelease, handledUpdateRelease)
@@ -40,14 +43,26 @@ class PreferencesRepository(private val context: Context) {
         val MENU_HISTORY_STACK = stringPreferencesKey("menu_history_stack")
         val DISMISSED_UPDATE_RELEASE = intPreferencesKey("dismissed_update_release")
         val HANDLED_UPDATE_RELEASE = intPreferencesKey("handled_update_release")
+        val REDUCE_MOTION = booleanPreferencesKey("reduce_motion")
+        val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
+        val FAVORITE_POST_KEYS = stringPreferencesKey("favorite_post_keys")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.appPrefsDataStore.data.map { prefs ->
+        val rawFavorites = prefs[Keys.FAVORITE_POST_KEYS].orEmpty()
+        val favSet = if (rawFavorites.isBlank()) {
+            emptySet()
+        } else {
+            rawFavorites.split("\n").mapNotNull { it.trim().takeIf(String::isNotEmpty) }.toSet()
+        }
         AppPreferences(
             darkTheme = prefs[Keys.DARK_THEME] ?: true,
             arabicLocale = prefs[Keys.ARABIC_LOCALE] ?: true,
             dismissedUpdateRelease = prefs[Keys.DISMISSED_UPDATE_RELEASE] ?: 0,
-            handledUpdateRelease = prefs[Keys.HANDLED_UPDATE_RELEASE] ?: 0
+            handledUpdateRelease = prefs[Keys.HANDLED_UPDATE_RELEASE] ?: 0,
+            reduceMotion = prefs[Keys.REDUCE_MOTION] ?: false,
+            hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
+            favoritePostKeys = favSet
         )
     }
 
@@ -85,6 +100,35 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setArabicLocale(enabled: Boolean) {
         context.appPrefsDataStore.edit { it[Keys.ARABIC_LOCALE] = enabled }
+    }
+
+    suspend fun setReduceMotion(enabled: Boolean) {
+        context.appPrefsDataStore.edit { it[Keys.REDUCE_MOTION] = enabled }
+    }
+
+    suspend fun setHapticFeedback(enabled: Boolean) {
+        context.appPrefsDataStore.edit { it[Keys.HAPTIC_FEEDBACK] = enabled }
+    }
+
+    suspend fun toggleFavoritePost(postKey: String): Boolean {
+        if (postKey.isBlank()) return false
+        var nowLiked = false
+        context.appPrefsDataStore.edit { prefs ->
+            val current = prefs[Keys.FAVORITE_POST_KEYS]
+                .orEmpty()
+                .split("\n")
+                .mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+                .toMutableSet()
+            nowLiked = if (postKey in current) {
+                current.remove(postKey)
+                false
+            } else {
+                current.add(postKey)
+                true
+            }
+            prefs[Keys.FAVORITE_POST_KEYS] = current.joinToString("\n")
+        }
+        return nowLiked
     }
 
     suspend fun setDismissedUpdateRelease(releaseNumber: Int) {

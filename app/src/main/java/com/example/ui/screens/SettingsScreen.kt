@@ -56,6 +56,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.Animation
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.TouchApp
 import com.example.BuildConfig
 import com.example.data.BotTreeHelper
 import com.example.ui.ApkDownloadPhase
@@ -63,6 +66,12 @@ import com.example.ui.ApkInstallPhase
 import com.example.ui.AppStrings
 import com.example.ui.AppUpdatePanelState
 import com.example.ui.UpdateCheckStatus
+import com.example.ui.motion.HoldToConfirmPillButton
+import com.example.ui.motion.MorphButtonState
+import com.example.ui.motion.MorphingProgressButton
+import com.example.ui.motion.SquashToggleSwitch
+import com.example.ui.motion.magneticPull
+import com.example.ui.motion.velocityTilt
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.StatusActiveGreen
 
@@ -85,7 +94,9 @@ fun SettingsTopBar(
             ) {
                 IconButton(
                     onClick = onBack,
-                    modifier = Modifier.testTag("settings_back_button")
+                    modifier = Modifier
+                        .magneticPull(maxOffset = 4.dp)
+                        .testTag("settings_back_button")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -123,7 +134,13 @@ fun SettingsScreenContent(
     onCancelDownload: () -> Unit,
     onApplyUpdate: () -> Unit,
     onOpenInstallPermission: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    reduceMotionEnabled: Boolean = false,
+    hapticFeedbackEnabled: Boolean = true,
+    onToggleReduceMotion: (Boolean) -> Unit = {},
+    onToggleHapticFeedback: (Boolean) -> Unit = {},
+    onClearCachedUpdate: () -> Unit = {},
+    onShortHoldHint: () -> Unit = {}
 ) {
     val release = state.latestRelease
     val isChecking = state.checkStatus == UpdateCheckStatus.CHECKING
@@ -180,6 +197,7 @@ fun SettingsScreenContent(
                 tonalElevation = 2.dp,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .velocityTilt(maxDegrees = 3.5f)
                     .testTag("settings_update_overview_card")
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -279,42 +297,24 @@ fun SettingsScreenContent(
                             )
                         }
 
-                        // Check for update button
-                        Button(
+                        // Check for update button (#6 Button to Progress)
+                        val checkMorphState = when (state.checkStatus) {
+                            UpdateCheckStatus.CHECKING -> MorphButtonState.Loading(strings.checkingForUpdates)
+                            UpdateCheckStatus.UP_TO_DATE -> MorphButtonState.Success(strings.updateStatusUpToDate)
+                            UpdateCheckStatus.ERROR,
+                            UpdateCheckStatus.INVALID_URL,
+                            UpdateCheckStatus.SIGNATURE_MISMATCH -> MorphButtonState.Error(strings.retry)
+                            else -> MorphButtonState.Idle(
+                                label = strings.checkForUpdatesButton,
+                                icon = Icons.Filled.Sync
+                            )
+                        }
+                        MorphingProgressButton(
+                            state = checkMorphState,
                             onClick = onCheckForUpdate,
                             enabled = !isChecking && !isDownloading && !isVerifying,
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(vertical = 13.dp, horizontal = 16.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("settings_check_update_button")
-                        ) {
-                            if (isChecking) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = strings.checkingForUpdates,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Filled.Sync,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = strings.checkForUpdatesButton,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
+                            modifier = Modifier.testTag("settings_check_update_button")
+                        )
                     }
                 }
             }
@@ -590,27 +590,22 @@ fun SettingsScreenContent(
                         } else if (readyPhase == null) {
                             val isRetry = state.downloadPhase is ApkDownloadPhase.Error ||
                                 state.downloadPhase is ApkDownloadPhase.Cancelled
-                            FilledTonalButton(
-                                onClick = onDownloadUpdate,
-                                enabled = canDownload,
-                                shape = RoundedCornerShape(14.dp),
-                                contentPadding = PaddingValues(vertical = 13.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("settings_download_update_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Download,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = if (isRetry) strings.retry else strings.downloadUpdateButton,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold
+                            val downloadMorphState = when (val dl = state.downloadPhase) {
+                                is ApkDownloadPhase.Verifying -> MorphButtonState.Loading(strings.verifyingUpdateStatus)
+                                is ApkDownloadPhase.Error -> MorphButtonState.Error(strings.retry)
+                                else -> MorphButtonState.Idle(
+                                    label = if (isRetry) strings.retry else strings.downloadUpdateButton,
+                                    icon = Icons.Filled.Download
                                 )
                             }
+                            MorphingProgressButton(
+                                state = downloadMorphState,
+                                onClick = onDownloadUpdate,
+                                enabled = canDownload,
+                                defaultContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                defaultContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.testTag("settings_download_update_button")
+                            )
                         }
 
                         // Apply Update button (enabled once verified APK is ready)
@@ -623,6 +618,7 @@ fun SettingsScreenContent(
                                     contentPadding = PaddingValues(vertical = 13.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .magneticPull(maxOffset = 4.dp)
                                         .testTag("settings_apply_update_button")
                                 ) {
                                     if (state.installPhase is ApkInstallPhase.Preparing) {
@@ -653,6 +649,7 @@ fun SettingsScreenContent(
                                         contentPadding = PaddingValues(vertical = 12.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .magneticPull(maxOffset = 3.dp)
                                             .testTag("settings_grant_install_permission_button")
                                     ) {
                                         Icon(
@@ -664,6 +661,15 @@ fun SettingsScreenContent(
                                         Text(strings.grantInstallPermissionButton)
                                     }
                                 }
+
+                                // #2 Hold to Confirm for clearing cached APK
+                                HoldToConfirmPillButton(
+                                    text = strings.holdToClearCacheButton,
+                                    icon = Icons.Filled.DeleteSweep,
+                                    onConfirmed = onClearCachedUpdate,
+                                    onShortTapHint = onShortHoldHint,
+                                    modifier = Modifier.testTag("settings_clear_cache_hold_button")
+                                )
                             }
                         }
                     }
@@ -678,6 +684,118 @@ fun SettingsScreenContent(
                     installPhase = state.installPhase,
                     strings = strings
                 )
+            }
+        }
+
+        // Motion & Interaction Preferences Card (#1 Toggle Squash)
+        item(key = "motion_preferences_section") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Animation,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = strings.motionSettingsSectionTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_motion_card")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Animation,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.reduceMotionTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = strings.reduceMotionSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            SquashToggleSwitch(
+                                checked = reduceMotionEnabled,
+                                onCheckedChange = onToggleReduceMotion,
+                                contentDescriptionText = strings.reduceMotionTitle,
+                                modifier = Modifier.testTag("settings_reduce_motion_toggle")
+                            )
+                        }
+
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.TouchApp,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.hapticFeedbackTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = strings.hapticFeedbackSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            SquashToggleSwitch(
+                                checked = hapticFeedbackEnabled,
+                                onCheckedChange = onToggleHapticFeedback,
+                                contentDescriptionText = strings.hapticFeedbackTitle,
+                                modifier = Modifier.testTag("settings_haptics_toggle")
+                            )
+                        }
+                    }
+                }
             }
         }
 

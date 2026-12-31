@@ -34,15 +34,20 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Close
@@ -111,6 +116,12 @@ import com.example.media.TelegramMediaService
 import com.example.ui.AppStrings
 import com.example.ui.DownloadProgressState
 import com.example.ui.theme.MonoFontFamily
+import com.example.ui.motion.HoldToConfirmIconButton
+import com.example.ui.motion.LiquidHeartButton
+import com.example.ui.motion.OriginAwareMenuAnchor
+import com.example.ui.motion.OriginAwareMenuItem
+import com.example.ui.motion.magneticPull
+import com.example.ui.motion.velocityTilt
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
@@ -220,7 +231,11 @@ fun CloudAudioPlayerCard(
     localFileUri: String? = null,
     isSavedInApp: Boolean = !localFileUri.isNullOrBlank(),
     onDeleteClick: (() -> Unit)? = null,
-    onCancelDownload: () -> Unit = {}
+    onCancelDownload: () -> Unit = {},
+    isFavorite: Boolean = false,
+    onToggleFavorite: (() -> Unit)? = null,
+    onCopyTitle: ((String) -> Unit)? = null,
+    onDeleteHint: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val fileId = post.fileId.orEmpty()
@@ -351,8 +366,13 @@ fun CloudAudioPlayerCard(
     val playerError = if (playbackState.errorFileId == fileId) playbackState.errorMessage else null
     val showPlaySpinner = pendingPlay || isBuffering
 
+    var showSpeedMenu by remember(fileId) { mutableStateOf(false) }
+    var showMoreMenu by remember(fileId) { mutableStateOf(false) }
+
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .velocityTilt(maxDegrees = 4f),
         shape = RoundedCornerShape(18.dp),
         color = if (isVoice) {
             MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
@@ -367,11 +387,11 @@ fun CloudAudioPlayerCard(
         tonalElevation = if (isActive) 3.dp else 1.dp
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            // 1. العنوان (Title)
+            // 1. العنوان + القلب السائل + قائمة خيارات من نقطة الضغط
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Icon(
                     imageVector = if (isVoice) Icons.Filled.Mic else Icons.Filled.MusicNote,
@@ -379,6 +399,7 @@ fun CloudAudioPlayerCard(
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(18.dp)
                 )
+                Spacer(Modifier.width(4.dp))
                 Text(
                     text = audioTitle,
                     style = MaterialTheme.typography.titleSmall,
@@ -387,6 +408,74 @@ fun CloudAudioPlayerCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                if (onToggleFavorite != null) {
+                    LiquidHeartButton(
+                        liked = isFavorite,
+                        onToggle = onToggleFavorite,
+                        likeContentDescription = strings.likeContentDesc,
+                        unlikeContentDescription = strings.unlikeContentDesc,
+                        modifier = Modifier.testTag("liquid_heart_${fileId.take(8)}")
+                    )
+                }
+                if (onCopyTitle != null || onToggleFavorite != null) {
+                    val menuItems = buildList {
+                        if (onCopyTitle != null) {
+                            add(
+                                OriginAwareMenuItem(
+                                    id = "copy",
+                                    label = strings.copyTitleAction,
+                                    icon = Icons.Filled.ContentCopy,
+                                    onClick = { onCopyTitle(audioTitle) }
+                                )
+                            )
+                        }
+                        if (onToggleFavorite != null) {
+                            add(
+                                OriginAwareMenuItem(
+                                    id = "fav",
+                                    label = if (isFavorite) strings.unlikeContentDesc else strings.likeContentDesc,
+                                    icon = if (isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                                    selected = isFavorite,
+                                    onClick = onToggleFavorite
+                                )
+                            )
+                        }
+                        if (onDeleteClick == null && !isSavedInApp) {
+                            val isDownloading = downloadState?.inProgress == true
+                            add(
+                                OriginAwareMenuItem(
+                                    id = "download",
+                                    label = if (isDownloading) strings.cancelDownload else strings.download,
+                                    icon = if (isDownloading) Icons.Outlined.Close else Icons.Filled.Download,
+                                    destructive = isDownloading,
+                                    onClick = { if (isDownloading) onCancelDownload() else onDownloadClick() }
+                                )
+                            )
+                        }
+                    }
+                    if (menuItems.isNotEmpty()) {
+                        OriginAwareMenuAnchor(
+                            expanded = showMoreMenu,
+                            onDismissRequest = { showMoreMenu = false },
+                            items = menuItems,
+                            menuTestTag = "audio_origin_menu_${fileId.take(8)}"
+                        ) {
+                            IconButton(
+                                onClick = { showMoreMenu = true },
+                                modifier = Modifier
+                                    .magneticPull(maxOffset = 4.dp)
+                                    .testTag("audio_more_button_${fileId.take(8)}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.MoreVert,
+                                    contentDescription = strings.moreOptionsDesc,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             // 2. المؤدي (Performer)
@@ -587,7 +676,9 @@ fun CloudAudioPlayerCard(
                             containerColor = MaterialTheme.colorScheme.primary,
                             contentColor = MaterialTheme.colorScheme.onPrimary
                         ),
-                        modifier = Modifier.testTag("audio_play_button_${fileId.take(8)}")
+                        modifier = Modifier
+                            .magneticPull(maxOffset = 5.dp)
+                            .testTag("audio_play_button_${fileId.take(8)}")
                     ) {
                         if (showPlaySpinner) {
                             CircularProgressIndicator(
@@ -604,28 +695,42 @@ fun CloudAudioPlayerCard(
                     }
 
                     if (isActive) {
-                        TextButton(
-                            onClick = {
-                                val next = when (playbackSpeed) {
-                                    1.0f -> 1.25f
-                                    1.25f -> 1.5f
-                                    1.5f -> 2.0f
-                                    else -> 1.0f
-                                }
-                                playbackSpeed = next
-                                SharedAudioPlayerEngine.setPlaybackSpeed(fileId, next)
-                            }
+                        val speedOptions = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+                        OriginAwareMenuAnchor(
+                            expanded = showSpeedMenu,
+                            onDismissRequest = { showSpeedMenu = false },
+                            items = speedOptions.map { option ->
+                                val label = if (option % 1f == 0f) "${option.toInt()}x" else "${option}x"
+                                OriginAwareMenuItem(
+                                    id = label,
+                                    label = "${strings.playbackSpeedLabel} $label",
+                                    icon = Icons.Filled.Speed,
+                                    selected = playbackSpeed == option,
+                                    onClick = {
+                                        playbackSpeed = option
+                                        SharedAudioPlayerEngine.setPlaybackSpeed(fileId, option)
+                                    }
+                                )
+                            },
+                            menuTestTag = "audio_speed_menu_${fileId.take(8)}"
                         ) {
-                            val speedLabel = if (playbackSpeed % 1f == 0f) {
-                                "${playbackSpeed.toInt()}x"
-                            } else {
-                                "${playbackSpeed}x"
+                            TextButton(
+                                onClick = { showSpeedMenu = true },
+                                modifier = Modifier
+                                    .magneticPull(maxOffset = 3.dp)
+                                    .testTag("audio_speed_button_${fileId.take(8)}")
+                            ) {
+                                val speedLabel = if (playbackSpeed % 1f == 0f) {
+                                    "${playbackSpeed.toInt()}x"
+                                } else {
+                                    "${playbackSpeed}x"
+                                }
+                                Text(
+                                    text = speedLabel,
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
                             }
-                            Text(
-                                text = speedLabel,
-                                fontFamily = MonoFontFamily,
-                                style = MaterialTheme.typography.labelSmall
-                            )
                         }
                     }
                 }
@@ -642,16 +747,13 @@ fun CloudAudioPlayerCard(
                         )
                     }
                     if (onDeleteClick != null) {
-                        IconButton(
-                            onClick = onDeleteClick,
+                        HoldToConfirmIconButton(
+                            icon = Icons.Outlined.Delete,
+                            contentDescription = strings.deleteDownload,
+                            onConfirmed = onDeleteClick,
+                            onShortTapHint = onDeleteHint,
                             modifier = Modifier.testTag("delete_download_${fileId.take(8)}")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Delete,
-                                contentDescription = strings.deleteDownload,
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        }
+                        )
                     } else {
                         DownloadIconAction(
                             downloadState = downloadState,
@@ -721,7 +823,8 @@ fun CloudVideoPlayerCard(
     localFileUri: String? = null,
     isSavedInApp: Boolean = !localFileUri.isNullOrBlank(),
     onDeleteClick: (() -> Unit)? = null,
-    onCancelDownload: () -> Unit = {}
+    onCancelDownload: () -> Unit = {},
+    onDeleteHint: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     var streamStarted by remember(post.fileId) { mutableStateOf(false) }
@@ -973,16 +1076,13 @@ fun CloudVideoPlayerCard(
                         modifier = Modifier.weight(1f)
                     )
                     if (onDeleteClick != null) {
-                        IconButton(
-                            onClick = onDeleteClick,
+                        HoldToConfirmIconButton(
+                            icon = Icons.Outlined.Delete,
+                            contentDescription = strings.deleteDownload,
+                            onConfirmed = onDeleteClick,
+                            onShortTapHint = onDeleteHint,
                             modifier = Modifier.testTag("delete_download_${post.fileId.orEmpty().take(8)}")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Delete,
-                                contentDescription = strings.deleteDownload,
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        }
+                        )
                     } else if (!isKnownTooBig) {
                         DownloadIconAction(
                             downloadState = downloadState,

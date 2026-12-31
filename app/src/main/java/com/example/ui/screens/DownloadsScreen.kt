@@ -2,6 +2,10 @@ package com.example.ui.screens
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,7 +34,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +56,11 @@ import com.example.media.TelegramMediaService
 import com.example.ui.AppStrings
 import com.example.ui.components.CloudAudioPlayerCard
 import com.example.ui.components.CloudVideoPlayerCard
+import com.example.ui.motion.GlidingPillTabBar
+import com.example.ui.motion.GlidingTabItem
+import com.example.ui.motion.HoldToConfirmIconButton
+import com.example.ui.motion.magneticPull
+import com.example.ui.motion.velocityTilt
 import com.example.ui.theme.MonoFontFamily
 
 @Composable
@@ -71,7 +84,9 @@ fun InAppDownloadsTopBar(
             ) {
                 IconButton(
                     onClick = onBack,
-                    modifier = Modifier.testTag("downloads_back_button")
+                    modifier = Modifier
+                        .magneticPull(maxOffset = 4.dp)
+                        .testTag("downloads_back_button")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -118,6 +133,7 @@ fun InAppDownloadsContent(
     onBack: () -> Unit,
     onDeleteItem: (DownloadedMediaItem) -> Unit,
     onAudioPlayTriggered: () -> Unit = {},
+    onDeleteHint: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -165,58 +181,99 @@ fun InAppDownloadsContent(
         return
     }
 
-    LazyColumn(
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("in_app_downloads_list")
-    ) {
-        items(items = downloads, key = { "saved_${it.fileId}" }) { item ->
-            val localUri = remember(item.localPath) { Uri.fromFile(item.file).toString() }
-            val post = remember(item) { item.toBotPost() }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val audioCount = remember(downloads) {
+        downloads.count { it.postType == PostType.AUDIO || it.postType == PostType.VOICE }
+    }
+    val otherCount = remember(downloads, audioCount) { downloads.size - audioCount }
+    val tabs = remember(downloads.size, audioCount, otherCount, strings) {
+        listOf(
+            GlidingTabItem("all", strings.tabAll, downloads.size),
+            GlidingTabItem("audio", strings.tabAudio, audioCount),
+            GlidingTabItem("other", strings.tabOther, otherCount)
+        )
+    }
 
-            when (item.postType) {
-                PostType.AUDIO, PostType.VOICE -> {
-                    CloudAudioPlayerCard(
-                        post = post,
-                        isVoice = item.postType == PostType.VOICE,
-                        resolution = null,
-                        downloadState = null,
-                        mediaService = mediaService,
-                        strings = strings,
-                        onRequestResolve = {},
-                        onRetryResolve = {},
-                        onPlayTracked = onAudioPlayTriggered,
-                        onDownloadClick = {},
-                        localFileUri = localUri,
-                        isSavedInApp = true,
-                        onDeleteClick = { onDeleteItem(item) }
-                    )
+    Column(modifier = modifier.fillMaxSize()) {
+        GlidingPillTabBar(
+            tabs = tabs,
+            selectedIndex = selectedTab,
+            onSelectTab = { selectedTab = it },
+            testTagPrefix = "downloads_tab",
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+        )
+
+        AnimatedContent(
+            targetState = selectedTab,
+            transitionSpec = { fadeIn() togetherWith fadeOut() },
+            label = "downloads_tab_filter",
+            modifier = Modifier.weight(1f)
+        ) { activeTab ->
+            val filteredDownloads = remember(downloads, activeTab) {
+                when (activeTab) {
+                    1 -> downloads.filter { it.postType == PostType.AUDIO || it.postType == PostType.VOICE }
+                    2 -> downloads.filter { it.postType != PostType.AUDIO && it.postType != PostType.VOICE }
+                    else -> downloads
                 }
-                PostType.VIDEO -> {
-                    CloudVideoPlayerCard(
-                        post = post,
-                        resolution = null,
-                        downloadState = null,
-                        mediaService = mediaService,
-                        imageLoader = imageLoader,
-                        strings = strings,
-                        onRequestResolve = {},
-                        onRetryResolve = {},
-                        onPlayTracked = {},
-                        onDownloadClick = {},
-                        localFileUri = localUri,
-                        isSavedInApp = true,
-                        onDeleteClick = { onDeleteItem(item) }
-                    )
-                }
-                else -> {
-                    SavedDocumentCard(
-                        item = item,
-                        strings = strings,
-                        onDeleteClick = { onDeleteItem(item) }
-                    )
+            }
+
+            LazyColumn(
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("in_app_downloads_list")
+            ) {
+                items(items = filteredDownloads, key = { "saved_${it.fileId}" }) { item ->
+                    val localUri = remember(item.localPath) { Uri.fromFile(item.file).toString() }
+                    val post = remember(item) { item.toBotPost() }
+
+                    when (item.postType) {
+                        PostType.AUDIO, PostType.VOICE -> {
+                            CloudAudioPlayerCard(
+                                post = post,
+                                isVoice = item.postType == PostType.VOICE,
+                                resolution = null,
+                                downloadState = null,
+                                mediaService = mediaService,
+                                strings = strings,
+                                onRequestResolve = {},
+                                onRetryResolve = {},
+                                onPlayTracked = onAudioPlayTriggered,
+                                onDownloadClick = {},
+                                localFileUri = localUri,
+                                isSavedInApp = true,
+                                onDeleteClick = { onDeleteItem(item) },
+                                onDeleteHint = onDeleteHint
+                            )
+                        }
+                        PostType.VIDEO -> {
+                            CloudVideoPlayerCard(
+                                post = post,
+                                resolution = null,
+                                downloadState = null,
+                                mediaService = mediaService,
+                                imageLoader = imageLoader,
+                                strings = strings,
+                                onRequestResolve = {},
+                                onRetryResolve = {},
+                                onPlayTracked = {},
+                                onDownloadClick = {},
+                                localFileUri = localUri,
+                                isSavedInApp = true,
+                                onDeleteClick = { onDeleteItem(item) },
+                                onDeleteHint = onDeleteHint
+                            )
+                        }
+                        else -> {
+                            SavedDocumentCard(
+                                item = item,
+                                strings = strings,
+                                onDeleteClick = { onDeleteItem(item) },
+                                onDeleteHint = onDeleteHint
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -227,11 +284,14 @@ fun InAppDownloadsContent(
 private fun SavedDocumentCard(
     item: DownloadedMediaItem,
     strings: AppStrings,
-    onDeleteClick: () -> Unit
+    onDeleteClick: () -> Unit,
+    onDeleteHint: (() -> Unit)? = null
 ) {
     val ext = item.localFileName.substringAfterLast('.', "FILE").uppercase().take(4)
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .velocityTilt(maxDegrees = 3.5f),
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 1.dp
@@ -292,16 +352,13 @@ private fun SavedDocumentCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            IconButton(
-                onClick = onDeleteClick,
+            HoldToConfirmIconButton(
+                icon = Icons.Outlined.Delete,
+                contentDescription = strings.deleteDownload,
+                onConfirmed = onDeleteClick,
+                onShortTapHint = onDeleteHint,
                 modifier = Modifier.testTag("delete_download_${item.fileId.take(8)}")
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Delete,
-                    contentDescription = strings.deleteDownload,
-                    tint = MaterialTheme.colorScheme.error
-                )
-            }
+            )
         }
     }
 }

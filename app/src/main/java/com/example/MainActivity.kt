@@ -8,10 +8,13 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -23,6 +26,9 @@ import com.example.media.SharedAudioPlayerEngine
 import com.example.media.TelegramMediaService
 import com.example.ui.MenuHubViewModel
 import com.example.ui.appStrings
+import com.example.ui.motion.LocalHapticsEnabled
+import com.example.ui.motion.LocalReduceMotion
+import com.example.ui.motion.isSystemReduceMotionEnabled
 import com.example.ui.screens.MenuHubScreen
 import com.example.ui.theme.TelegramMenuHubTheme
 import com.google.firebase.firestore.FirebaseFirestore
@@ -63,6 +69,7 @@ class MainActivity : ComponentActivity() {
 private fun TelegramMenuHubApp(
     onThemeChanged: (Boolean) -> Unit
 ) {
+    val context = LocalContext.current
     val darkTheme = true
     val arabicLocale = true
 
@@ -72,6 +79,7 @@ private fun TelegramMenuHubApp(
 
     val layoutDirection = LayoutDirection.Rtl
     val strings = remember(arabicLocale) { appStrings(arabicLocale) }
+    val systemReduceMotion = remember(context) { isSystemReduceMotionEnabled(context) }
 
     CompositionLocalProvider(LocalLayoutDirection provides layoutDirection) {
         TelegramMenuHubTheme(darkTheme = darkTheme) {
@@ -94,11 +102,17 @@ private fun TelegramMenuHubApp(
                     }
                 }
             )
+            val preferences by hubViewModel.preferences.collectAsStateWithLifecycle()
 
-            MenuHubScreen(
-                viewModel = hubViewModel,
-                strings = strings
-            )
+            CompositionLocalProvider(
+                LocalReduceMotion provides (systemReduceMotion || preferences.reduceMotion),
+                LocalHapticsEnabled provides preferences.hapticFeedback
+            ) {
+                MenuHubScreen(
+                    viewModel = hubViewModel,
+                    strings = strings
+                )
+            }
         }
     }
 }

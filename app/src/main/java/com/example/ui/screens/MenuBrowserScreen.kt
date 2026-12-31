@@ -1,17 +1,24 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.content.Intent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
@@ -70,13 +77,16 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -89,6 +99,7 @@ import com.example.BuildConfig
 import com.example.data.AppSignatureHelper
 import com.example.data.AppUpdateInfo
 import com.example.data.BotData
+import com.example.data.BotPost
 import com.example.data.BotTreeHelper
 import com.example.data.IndexedButton
 import com.example.data.SearchMatch
@@ -97,6 +108,13 @@ import com.example.ui.MenuHubViewModel
 import com.example.ui.UiState
 import com.example.ui.components.LoadingSkeletonList
 import com.example.ui.components.PostCardItem
+import com.example.ui.motion.GlidingPillTabBar
+import com.example.ui.motion.GlidingTabItem
+import com.example.ui.motion.LocalReduceMotion
+import com.example.ui.motion.MotionSpecs
+import com.example.ui.motion.SkeletonHandoffContainer
+import com.example.ui.motion.magneticPull
+import com.example.ui.motion.velocityTilt
 import com.example.ui.theme.MonoFontFamily
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -374,6 +392,12 @@ fun MenuHubScreen(
                         onOpenInstallPermission = {
                             viewModel.openInstallUnknownAppsPermission(context)
                         },
+                        reduceMotionEnabled = preferences.reduceMotion,
+                        hapticFeedbackEnabled = preferences.hapticFeedback,
+                        onToggleReduceMotion = { viewModel.setReduceMotion(it) },
+                        onToggleHapticFeedback = { viewModel.setHapticFeedback(it) },
+                        onClearCachedUpdate = { viewModel.clearCachedUpdateApk(strings) },
+                        onShortHoldHint = { viewModel.showHint(strings.holdToClearCacheButton) },
                         modifier = Modifier.weight(1f)
                     )
                 } else if (showDownloadsScreen) {
@@ -387,6 +411,7 @@ fun MenuHubScreen(
                             viewModel.deleteDownloadedMedia(item.fileId, strings)
                         },
                         onAudioPlayTriggered = ensureNotificationPermissionIfNeeded,
+                        onDeleteHint = { viewModel.showHint(strings.holdToDeleteHint) },
                         modifier = Modifier.weight(1f)
                     )
                 } else {
@@ -404,21 +429,28 @@ fun MenuHubScreen(
                             .fillMaxWidth()
                             .testTag("menu_pull_to_refresh")
                     ) {
-                        when (val state = botDataState) {
-                            UiState.Loading -> LoadingSkeletonList()
-                            is UiState.Error -> {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .verticalScroll(rememberScrollState())
-                                ) {
-                                    ErrorStateCard(
-                                        message = state.message,
-                                        modifier = Modifier.padding(16.dp)
-                                    )
+                        // #5 Skeleton Handoff: seamless crossfade + subtle scale & lift into live content
+                        SkeletonHandoffContainer(
+                            isLoading = botDataState is UiState.Loading,
+                            contentKey = botDataState,
+                            modifier = Modifier.fillMaxSize(),
+                            skeletonContent = { LoadingSkeletonList() }
+                        ) { state ->
+                            when (state) {
+                                UiState.Loading -> LoadingSkeletonList()
+                                is UiState.Error -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                    ) {
+                                        ErrorStateCard(
+                                            message = state.message,
+                                            modifier = Modifier.padding(16.dp)
+                                        )
+                                    }
                                 }
-                            }
-                            is UiState.Success -> {
+                                is UiState.Success -> {
                                 val data = state.data
                                 if (data == null || (data.mainPosts.isEmpty() && data.buttons.none { !it.hidden })) {
                                     Box(
@@ -460,8 +492,16 @@ fun MenuHubScreen(
                                     val allPosts = remember(data, path) {
                                         BotTreeHelper.getPostsAtPath(data, path)
                                     }
-                                    val visiblePosts = remember(allPosts, visiblePostCount) {
-                                        allPosts.take(visiblePostCount)
+                                    var selectedContentTab by rememberSaveable(path) { mutableIntStateOf(0) }
+                                    val favoriteKeys = preferences.favoritePostKeys
+                                    val favoritePosts = remember(allPosts, favoriteKeys, path) {
+                                        allPosts.filterIndexed { idx, post ->
+                                            buildFavoritePostKey(path, idx, post) in favoriteKeys
+                                        }
+                                    }
+                                    val activePosts = if (selectedContentTab == 1) favoritePosts else allPosts
+                                    val visiblePosts = remember(activePosts, visiblePostCount) {
+                                        activePosts.take(visiblePostCount)
                                     }
                                     val buttonRows = remember(data, path) {
                                         BotTreeHelper.getButtonRowsAtPath(
@@ -481,22 +521,74 @@ fun MenuHubScreen(
                                         verticalArrangement = Arrangement.spacedBy(12.dp),
                                         modifier = Modifier.fillMaxSize()
                                     ) {
+                                        // #4 Tab Pill Glide for switching All / Favorites when posts exist
+                                        if (allPosts.isNotEmpty()) {
+                                            item(key = "posts_filter_tabs") {
+                                                GlidingPillTabBar(
+                                                    tabs = listOf(
+                                                        GlidingTabItem("all", strings.tabAll, allPosts.size),
+                                                        GlidingTabItem("favorites", strings.tabFavorites, favoritePosts.size)
+                                                    ),
+                                                    selectedIndex = selectedContentTab,
+                                                    onSelectTab = { selectedContentTab = it },
+                                                    testTagPrefix = "menu_content_tab"
+                                                )
+                                            }
+                                        }
+
                                         // Sequential Posts section
-                                        if (visiblePosts.isNotEmpty()) {
+                                        if (selectedContentTab == 1 && favoritePosts.isEmpty() && allPosts.isNotEmpty()) {
+                                            item(key = "favorites_empty_state") {
+                                                Surface(
+                                                    shape = RoundedCornerShape(18.dp),
+                                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                                                    ),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .testTag("favorites_empty_card")
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.padding(20.dp),
+                                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = strings.favoritesEmptyTitle,
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            textAlign = TextAlign.Center
+                                                        )
+                                                        Text(
+                                                            text = strings.favoritesEmptyBody,
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            textAlign = TextAlign.Center
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        } else if (visiblePosts.isNotEmpty()) {
                                             item(key = "posts_header") {
                                                 SectionHeaderRow(
-                                                    title = strings.postsSection,
-                                                    count = allPosts.size
+                                                    title = if (selectedContentTab == 1) strings.tabFavorites else strings.postsSection,
+                                                    count = activePosts.size
                                                 )
                                             }
                                             itemsIndexed(
                                                 items = visiblePosts,
-                                                key = { idx, p -> "post_${path.joinToString("_")}_${idx}_${p.timestamp}_${p.fileId.orEmpty().take(8)}" }
+                                                key = { idx, p -> "post_${selectedContentTab}_${path.joinToString("_")}_${idx}_${p.timestamp}_${p.fileId.orEmpty().take(8)}" }
                                             ) { idx, post ->
-                                                if (idx == visiblePosts.lastIndex && visiblePosts.size < allPosts.size) {
+                                                if (idx == visiblePosts.lastIndex && visiblePosts.size < activePosts.size) {
                                                     LaunchedEffect(visiblePosts.size) {
                                                         viewModel.loadMorePosts()
                                                     }
+                                                }
+                                                val originalIdx = remember(allPosts, post) { allPosts.indexOf(post).coerceAtLeast(idx) }
+                                                val favKey = remember(path, originalIdx, post) {
+                                                    buildFavoritePostKey(path, originalIdx, post)
                                                 }
                                                 PostCardItem(
                                                     post = post,
@@ -522,26 +614,36 @@ fun MenuHubScreen(
                                                         postToCancel.fileId?.let { fid ->
                                                             viewModel.cancelDownload(fid, strings)
                                                         }
+                                                    },
+                                                    isFavorite = favKey in favoriteKeys,
+                                                    onToggleFavorite = {
+                                                        viewModel.toggleFavoritePost(favKey, strings)
+                                                    },
+                                                    onCopyTitle = { titleText ->
+                                                        val cm = context.getSystemService(ClipboardManager::class.java)
+                                                        cm?.setPrimaryClip(ClipData.newPlainText("title", titleText))
+                                                        viewModel.showHint(strings.copiedToast)
                                                     }
                                                 )
                                             }
-                                            if (visiblePosts.size < allPosts.size) {
+                                            if (visiblePosts.size < activePosts.size) {
                                                 item(key = "load_more_posts") {
                                                     OutlinedButton(
                                                         onClick = { viewModel.loadMorePosts() },
                                                         shape = RoundedCornerShape(14.dp),
                                                         modifier = Modifier
                                                             .fillMaxWidth()
+                                                            .magneticPull(maxOffset = 4.dp)
                                                             .testTag("load_more_posts_button")
                                                     ) {
-                                                        Text("${strings.loadMorePosts} (${allPosts.size - visiblePosts.size})")
+                                                        Text("${strings.loadMorePosts} (${activePosts.size - visiblePosts.size})")
                                                     }
                                                 }
                                             }
                                         }
 
                                         // Menu Buttons Grid respecting buttons_layout_user
-                                        if (buttonRows.isNotEmpty()) {
+                                        if (buttonRows.isNotEmpty() && selectedContentTab == 0) {
                                             item(key = "menu_header") {
                                                 if (visiblePosts.isNotEmpty()) {
                                                     Spacer(Modifier.height(4.dp))
@@ -575,7 +677,7 @@ fun MenuHubScreen(
                                             }
                                         }
 
-                                        if (visiblePosts.isEmpty() && buttonRows.isEmpty()) {
+                                        if (visiblePosts.isEmpty() && buttonRows.isEmpty() && selectedContentTab == 0) {
                                             item(key = "empty_submenu") {
                                                 Surface(
                                                     shape = RoundedCornerShape(18.dp),
@@ -600,6 +702,7 @@ fun MenuHubScreen(
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -717,7 +820,9 @@ private fun AppUpdateBannerCard(
                     Button(
                         onClick = onUpdateClick,
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.testTag("app_update_button")
+                        modifier = Modifier
+                            .magneticPull(maxOffset = 4.dp)
+                            .testTag("app_update_button")
                     ) {
                         Text(
                             text = actionLabel,
@@ -814,6 +919,14 @@ internal fun CompactNavigationHeader(
         BotTreeHelper.getBreadcrumbs(data, currentPath, strings.mainMenu)
     }
     val focusRequester = remember { FocusRequester() }
+    val reduceMotion = LocalReduceMotion.current
+
+    // #8 Search Expand: smooth animated expansion progress driving capsule width & icon glide
+    val searchExpandProgress by animateFloatAsState(
+        targetValue = if (isSearchExpanded) 1f else 0f,
+        animationSpec = if (reduceMotion) tween(80) else MotionSpecs.snappySpring(),
+        label = "search_expand_progress"
+    )
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -822,7 +935,25 @@ internal fun CompactNavigationHeader(
         Column(modifier = Modifier.statusBarsPadding()) {
             AnimatedContent(
                 targetState = isSearchExpanded,
-                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                transitionSpec = {
+                    if (reduceMotion) {
+                        fadeIn(tween(80)) togetherWith fadeOut(tween(80))
+                    } else if (targetState) {
+                        (expandHorizontally(
+                            expandFrom = Alignment.End,
+                            animationSpec = MotionSpecs.snappySpring()
+                        ) + fadeIn(tween(200, easing = FastOutSlowInEasing)))
+                            .togetherWith(fadeOut(tween(130)))
+                    } else {
+                        fadeIn(tween(200))
+                            .togetherWith(
+                                shrinkHorizontally(
+                                    shrinkTowards = Alignment.End,
+                                    animationSpec = MotionSpecs.snappySpring()
+                                ) + fadeOut(tween(150))
+                            )
+                    }
+                },
                 label = "search_bar_toggle"
             ) { expanded ->
                 if (expanded) {
@@ -833,7 +964,8 @@ internal fun CompactNavigationHeader(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.End
                     ) {
                         OutlinedTextField(
                             value = searchQuery,
@@ -849,13 +981,21 @@ internal fun CompactNavigationHeader(
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Filled.Search,
-                                    contentDescription = strings.searchPlaceholder
+                                    contentDescription = strings.searchPlaceholder,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.graphicsLayer {
+                                        val s = 0.85f + (0.15f * searchExpandProgress)
+                                        scaleX = s
+                                        scaleY = s
+                                    }
                                 )
                             },
                             trailingIcon = {
                                 IconButton(
                                     onClick = onCloseSearch,
-                                    modifier = Modifier.testTag("close_search_button")
+                                    modifier = Modifier
+                                        .magneticPull(maxOffset = 3.dp)
+                                        .testTag("close_search_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Close,
@@ -864,7 +1004,7 @@ internal fun CompactNavigationHeader(
                                 }
                             },
                             singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
+                            shape = RoundedCornerShape(18.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
                                 unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -872,7 +1012,7 @@ internal fun CompactNavigationHeader(
                                 unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
                             ),
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .fillMaxWidth(0.32f + 0.68f * searchExpandProgress.coerceIn(0f, 1f))
                                 .focusRequester(focusRequester)
                                 .testTag("search_buttons_input")
                         )
@@ -887,7 +1027,9 @@ internal fun CompactNavigationHeader(
                         if (currentPath.isNotEmpty()) {
                             IconButton(
                                 onClick = onBack,
-                                modifier = Modifier.testTag("menu_back_button")
+                                modifier = Modifier
+                                    .magneticPull(maxOffset = 4.dp)
+                                    .testTag("menu_back_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -942,7 +1084,9 @@ internal fun CompactNavigationHeader(
 
                         IconButton(
                             onClick = onOpenSettings,
-                            modifier = Modifier.testTag("open_settings_button")
+                            modifier = Modifier
+                                .magneticPull(maxOffset = 4.dp)
+                                .testTag("open_settings_button")
                         ) {
                             if (hasUpdateBadge) {
                                 BadgedBox(badge = { Badge() }) {
@@ -961,7 +1105,9 @@ internal fun CompactNavigationHeader(
 
                         IconButton(
                             onClick = onOpenDownloads,
-                            modifier = Modifier.testTag("open_downloads_button")
+                            modifier = Modifier
+                                .magneticPull(maxOffset = 4.dp)
+                                .testTag("open_downloads_button")
                         ) {
                             if (downloadsCount > 0) {
                                 BadgedBox(
@@ -988,7 +1134,9 @@ internal fun CompactNavigationHeader(
 
                         IconButton(
                             onClick = onOpenSearch,
-                            modifier = Modifier.testTag("open_search_button")
+                            modifier = Modifier
+                                .magneticPull(maxOffset = 4.dp)
+                                .testTag("open_search_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Search,
@@ -1022,7 +1170,9 @@ private fun MenuGridButtonCard(
             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
         ),
         tonalElevation = 1.dp,
-        modifier = modifier.testTag("menu_btn_${indexedButton.fullPath.joinToString("_")}")
+        modifier = modifier
+            .velocityTilt(maxDegrees = 5f)
+            .testTag("menu_btn_${indexedButton.fullPath.joinToString("_")}")
     ) {
         Row(
             modifier = Modifier
@@ -1075,49 +1225,76 @@ private fun SearchResultsList(
         return
     }
 
+    val reduceMotion = LocalReduceMotion.current
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("search_results_list")
     ) {
-        items(items = matches, key = { "search_${it.path.joinToString("_")}" }) { match ->
-            Surface(
-                onClick = { onSelectPath(match.path) },
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
+        itemsIndexed(items = matches, key = { _, m -> "search_${m.path.joinToString("_")}" }) { idx, match ->
+            var revealed by remember(match.path) { mutableStateOf(reduceMotion) }
+            LaunchedEffect(match.path) { revealed = true }
+            AnimatedVisibility(
+                visible = revealed,
+                enter = if (reduceMotion) {
+                    fadeIn(tween(60))
+                } else {
+                    val delayMs = (idx.coerceAtMost(6) * 28)
+                    fadeIn(tween(220, delayMillis = delayMs, easing = FastOutSlowInEasing)) +
+                        slideInVertically(
+                            initialOffsetY = { it / 3 },
+                            animationSpec = tween(240, delayMillis = delayMs, easing = FastOutSlowInEasing)
+                        )
+                }
             ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                Surface(
+                    onClick = { onSelectPath(match.path) },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .velocityTilt(maxDegrees = 4f)
                 ) {
-                    if (match.button.subButtons.any { !it.hidden }) {
-                        Icon(
-                            imageVector = Icons.Filled.Folder,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = match.button.name,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = match.breadcrumbLabel,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (match.button.subButtons.any { !it.hidden }) {
+                            Icon(
+                                imageVector = Icons.Filled.Folder,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = match.button.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = match.breadcrumbLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
         }
     }
+}
+
+private fun buildFavoritePostKey(path: List<Int>, index: Int, post: BotPost): String {
+    val fileId = post.fileId?.trim().orEmpty()
+    if (fileId.isNotEmpty()) return "file:$fileId"
+    return "post:${path.joinToString("_")}:$index:${post.timestamp}:${post.content.orEmpty().hashCode()}"
 }
 
 @Composable

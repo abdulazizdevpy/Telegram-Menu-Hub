@@ -864,6 +864,49 @@ class MenuHubViewModel(
         }
     }
 
+    fun setReduceMotion(enabled: Boolean) {
+        viewModelScope.launch {
+            runCatching { preferencesRepository.setReduceMotion(enabled) }
+        }
+    }
+
+    fun setHapticFeedback(enabled: Boolean) {
+        viewModelScope.launch {
+            runCatching { preferencesRepository.setHapticFeedback(enabled) }
+        }
+    }
+
+    fun toggleFavoritePost(postKey: String, strings: AppStrings) {
+        viewModelScope.launch {
+            val liked = runCatching { preferencesRepository.toggleFavoritePost(postKey) }.getOrNull()
+            if (liked != null) {
+                postSnackbar(if (liked) strings.addedToFavoritesToast else strings.removedFromFavoritesToast)
+            }
+        }
+    }
+
+    fun clearCachedUpdateApk(strings: AppStrings) {
+        val current = _appUpdatePanelState.value
+        val ready = current.downloadPhase as? ApkDownloadPhase.ReadyToInstall
+        viewModelScope.launch {
+            ready?.let { runCatching { File(it.verifiedApk.filePath).delete() } }
+            current.latestRelease?.let { rel ->
+                runCatching { appUpdateManager.getCachedApkFile(rel.effectiveReleaseNumber).delete() }
+            }
+            _appUpdatePanelState.update {
+                it.copy(
+                    downloadPhase = ApkDownloadPhase.Idle,
+                    installPhase = ApkInstallPhase.Idle
+                )
+            }
+            postSnackbar(strings.cacheClearedToast)
+        }
+    }
+
+    fun showHint(message: String) {
+        postSnackbar(message)
+    }
+
     companion object {
         private const val TAG = "MenuHubVM"
         private const val STOP_TIMEOUT_MS = 5000L

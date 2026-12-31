@@ -1,11 +1,6 @@
 package com.example.ui.components
 
 import android.net.Uri
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -69,6 +64,10 @@ import com.example.media.MediaResolutionResult
 import com.example.media.TelegramMediaService
 import com.example.ui.AppStrings
 import com.example.ui.DownloadProgressState
+import com.example.ui.motion.LiquidHeartButton
+import com.example.ui.motion.ShimmerSkeletonBox
+import com.example.ui.motion.magneticPull
+import com.example.ui.motion.velocityTilt
 import com.example.ui.theme.MonoFontFamily
 
 @Composable
@@ -85,7 +84,10 @@ fun PostCardItem(
     onDownloadClick: (BotPost) -> Unit,
     modifier: Modifier = Modifier,
     savedDownload: DownloadedMediaItem? = null,
-    onCancelDownload: (BotPost) -> Unit = {}
+    onCancelDownload: (BotPost) -> Unit = {},
+    isFavorite: Boolean = false,
+    onToggleFavorite: (() -> Unit)? = null,
+    onCopyTitle: ((String) -> Unit)? = null
 ) {
     val fileId = post.fileId
     val localFileUri = savedDownload?.file?.takeIf { it.exists() && it.length() > 0L }?.let {
@@ -94,7 +96,13 @@ fun PostCardItem(
     val isSavedInApp = localFileUri != null
 
     when (post.type) {
-        PostType.TEXT -> TextPostCard(post = post, modifier = modifier)
+        PostType.TEXT -> TextPostCard(
+            post = post,
+            strings = strings,
+            isFavorite = isFavorite,
+            onToggleFavorite = onToggleFavorite,
+            modifier = modifier
+        )
         PostType.PHOTO -> PhotoPostCard(
             post = post,
             resolution = resolution,
@@ -102,6 +110,8 @@ fun PostCardItem(
             strings = strings,
             onRequestResolve = { if (!fileId.isNullOrBlank()) onRequestResolve(fileId, false) },
             onRetryResolve = { if (!fileId.isNullOrBlank()) onRetryResolve(fileId) },
+            isFavorite = isFavorite,
+            onToggleFavorite = onToggleFavorite,
             modifier = modifier
         )
         PostType.VIDEO -> CloudVideoPlayerCard(
@@ -134,7 +144,10 @@ fun PostCardItem(
             modifier = modifier,
             localFileUri = localFileUri,
             isSavedInApp = isSavedInApp,
-            onCancelDownload = { onCancelDownload(post) }
+            onCancelDownload = { onCancelDownload(post) },
+            isFavorite = isFavorite,
+            onToggleFavorite = onToggleFavorite,
+            onCopyTitle = onCopyTitle
         )
         PostType.VOICE -> CloudAudioPlayerCard(
             post = post,
@@ -150,7 +163,10 @@ fun PostCardItem(
             modifier = modifier,
             localFileUri = localFileUri,
             isSavedInApp = isSavedInApp,
-            onCancelDownload = { onCancelDownload(post) }
+            onCancelDownload = { onCancelDownload(post) },
+            isFavorite = isFavorite,
+            onToggleFavorite = onToggleFavorite,
+            onCopyTitle = onCopyTitle
         )
         PostType.DOCUMENT -> DocumentPostCard(
             post = post,
@@ -159,6 +175,8 @@ fun PostCardItem(
             strings = strings,
             onDownloadClick = { onDownloadClick(post) },
             onCancelDownload = { onCancelDownload(post) },
+            isFavorite = isFavorite,
+            onToggleFavorite = onToggleFavorite,
             modifier = modifier
         )
         PostType.STICKER -> StickerPostCard(
@@ -186,10 +204,15 @@ fun PostCardItem(
 @Composable
 private fun TextPostCard(
     post: BotPost,
+    strings: AppStrings,
+    isFavorite: Boolean,
+    onToggleFavorite: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .velocityTilt(maxDegrees = 3.5f),
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 1.dp
@@ -199,13 +222,27 @@ private fun TextPostCard(
                 markdown = post.content.orEmpty(),
                 style = MaterialTheme.typography.bodyLarge
             )
-            if (post.timestamp.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = formatTimestampLabel(post.timestamp),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            if (post.timestamp.isNotBlank() || onToggleFavorite != null) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (post.timestamp.isNotBlank()) formatTimestampLabel(post.timestamp) else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (onToggleFavorite != null) {
+                        LiquidHeartButton(
+                            liked = isFavorite,
+                            onToggle = onToggleFavorite,
+                            likeContentDescription = strings.likeContentDesc,
+                            unlikeContentDescription = strings.unlikeContentDesc
+                        )
+                    }
+                }
             }
         }
     }
@@ -219,6 +256,8 @@ private fun PhotoPostCard(
     strings: AppStrings,
     onRequestResolve: () -> Unit,
     onRetryResolve: () -> Unit,
+    isFavorite: Boolean,
+    onToggleFavorite: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -269,7 +308,7 @@ private fun PhotoPostCard(
                 }
             }
 
-            if (!post.caption.isNullOrBlank() || resolution !is MediaResolutionResult.Ready) {
+            if (!post.caption.isNullOrBlank() || resolution !is MediaResolutionResult.Ready || onToggleFavorite != null) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     MediaErrorBannerIfNeeded(
                         resolution = resolution,
@@ -277,11 +316,27 @@ private fun PhotoPostCard(
                         strings = strings,
                         onRetry = onRetryResolve
                     )
-                    if (!post.caption.isNullOrBlank()) {
-                        MarkdownText(
-                            markdown = post.caption,
-                            style = MaterialTheme.typography.bodyMedium
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (!post.caption.isNullOrBlank()) {
+                                MarkdownText(
+                                    markdown = post.caption,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                        }
+                        if (onToggleFavorite != null) {
+                            LiquidHeartButton(
+                                liked = isFavorite,
+                                onToggle = onToggleFavorite,
+                                likeContentDescription = strings.likeContentDesc,
+                                unlikeContentDescription = strings.unlikeContentDesc
+                            )
+                        }
                     }
                 }
             }
@@ -372,6 +427,8 @@ private fun DocumentPostCard(
     strings: AppStrings,
     onDownloadClick: () -> Unit,
     onCancelDownload: () -> Unit,
+    isFavorite: Boolean,
+    onToggleFavorite: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
     val fileName = post.fileName?.takeIf { it.isNotBlank() } ?: strings.documentLabel
@@ -379,7 +436,9 @@ private fun DocumentPostCard(
     val isDownloading = downloadState?.inProgress == true
 
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .velocityTilt(maxDegrees = 3.5f),
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 1.dp
@@ -432,6 +491,15 @@ private fun DocumentPostCard(
                     )
                 }
 
+                if (onToggleFavorite != null) {
+                    LiquidHeartButton(
+                        liked = isFavorite,
+                        onToggle = onToggleFavorite,
+                        likeContentDescription = strings.likeContentDesc,
+                        unlikeContentDescription = strings.unlikeContentDesc
+                    )
+                }
+
                 Button(
                     onClick = if (isDownloading) onCancelDownload else onDownloadClick,
                     shape = RoundedCornerShape(12.dp),
@@ -439,7 +507,9 @@ private fun DocumentPostCard(
                         containerColor = if (isDownloading) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primary,
                         contentColor = if (isDownloading) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimary
                     ),
-                    modifier = Modifier.testTag("download_doc_${post.fileId.orEmpty().take(8)}")
+                    modifier = Modifier
+                        .magneticPull(maxOffset = 4.dp)
+                        .testTag("download_doc_${post.fileId.orEmpty().take(8)}")
                 ) {
                     Icon(
                         imageVector = when {
@@ -559,60 +629,58 @@ private fun StickerPostCard(
 
 @Composable
 fun LoadingSkeletonList(modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "skeleton")
-    val alpha by transition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 0.78f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "skeleton_alpha"
-    )
-    val base = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = alpha)
-
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag("loading_skeleton_list"),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Box(
+        ShimmerSkeletonBox(
+            shape = RoundedCornerShape(18.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(84.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(base)
+                .height(88.dp)
         )
-        Box(
+        ShimmerSkeletonBox(
+            shape = RoundedCornerShape(8.dp),
             modifier = Modifier
-                .fillMaxWidth(0.62f)
+                .fillMaxWidth(0.56f)
                 .height(20.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(base)
         )
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Box(
+            ShimmerSkeletonBox(
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .weight(1f)
                     .height(64.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(base)
             )
-            Box(
+            ShimmerSkeletonBox(
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .weight(1f)
                     .height(64.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(base)
             )
         }
-        Box(
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ShimmerSkeletonBox(
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(64.dp)
+            )
+            ShimmerSkeletonBox(
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(64.dp)
+            )
+        }
+        ShimmerSkeletonBox(
+            shape = RoundedCornerShape(18.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(base)
+                .height(74.dp)
         )
     }
 }
