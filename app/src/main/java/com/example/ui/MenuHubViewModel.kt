@@ -19,6 +19,7 @@ import com.example.media.SharedAudioPlayerEngine
 import com.example.media.TelegramMediaService
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
@@ -240,6 +242,7 @@ class MenuHubViewModel(
     }
 
     private val resolvingFileIds = mutableSetOf<String>()
+    private val activeDownloadJobs = ConcurrentHashMap<String, Job>()
 
     fun ensureMediaResolved(fileId: String?, verifyWithHead: Boolean = false) {
         if (fileId.isNullOrBlank()) return
@@ -288,13 +291,38 @@ class MenuHubViewModel(
             PostType.ANIMATION -> "mp4"
             else -> "bin"
         }
+        val fallbackLabel = when (post.type) {
+            PostType.AUDIO -> strings.audioLabel
+            PostType.VOICE -> strings.voiceMessage
+            PostType.VIDEO -> strings.videoLabel
+            PostType.DOCUMENT -> strings.documentLabel
+            else -> strings.audioLabel
+        }
+        val cachedMeta = SharedAudioPlayerEngine.trackMetadata.value[fid]
+        val resolvedTitle = when (post.type) {
+            PostType.AUDIO -> post.resolveAudioTitle(cachedMeta?.title, fallbackLabel)
+            PostType.VOICE -> post.appTitle?.trim()?.takeIf { it.isNotEmpty() }
+                ?: post.title?.trim()?.takeIf { it.isNotEmpty() }
+                ?: post.caption?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: fallbackLabel
+            else -> post.appTitle?.trim()?.takeIf { it.isNotEmpty() }
+                ?: post.title?.trim()?.takeIf { it.isNotEmpty() }
+                ?: post.fileName?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() }
+                ?: post.caption?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: fallbackLabel
+        }
+        val resolvedPerformer = post.resolveAudioPerformer(cachedMeta?.performer)
+        val seqNumber = downloadRepository.getNextSequenceNumber()
         val targetFile = downloadRepository.getTargetFile(
             fileId = fid,
-            preferredFileName = post.fileName ?: post.title,
+            sequenceNumber = seqNumber,
+            title = resolvedTitle,
+            performer = resolvedPerformer,
+            preferredFileName = post.fileName,
             fallbackExt = fallbackExt
         )
 
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             _downloadStates.update {
                 it + (fid to DownloadProgressState(
                     inProgress = true,
@@ -303,89 +331,106 @@ class MenuHubViewModel(
                 ))
             }
             var lastEmitMs = 0L
-            val result = mediaService.downloadMediaToAppFile(
-                fileId = fid,
-                targetFile = targetFile,
-                preferredFileName = post.fileName ?: post.title,
-                mimeType = post.mimeType,
-                onProgress = { read, total ->
-                    val now = System.currentTimeMillis()
-                    val isComplete = total > 0L && read >= total
-                    if (isComplete || now - lastEmitMs >= 50L) {
-                        lastEmitMs = now
-                        _downloadStates.update { map ->
-                            map + (fid to DownloadProgressState(
-                                inProgress = true,
-                                bytesRead = read,
-                                totalBytes = if (total > 0L) total else (post.fileSize ?: -1L)
-                            ))
+            try {
+                val result = mediaService.downloadMediaToAppFile(
+                    fileId = fid,
+                    targetFile = targetFile,
+                    preferredFileName = targetFile.name,
+                    mimeType = post.mimeType,
+                    onProgress = { read, total ->
+                        val now = System.currentTimeMillis()
+                        val isComplete = total > 0L && read >= total
+                        if (isComplete || now - lastEmitMs >= 50L) {
+                            lastEmitMs = now
+                            _downloadStates.update { map ->
+                                map + (fid to DownloadProgressState(
+                                    inProgress = true,
+                                    bytesRead = read,
+                                    totalBytes = if (total > 0L) total else (post.fileSize ?: -1L)
+                                ))
+                            }
                         }
                     }
-                }
-            )
-            when (result) {
-                is DownloadResult.Success -> {
-                    val savedFile = result.savedFile ?: targetFile
-                    val cachedMeta = SharedAudioPlayerEngine.trackMetadata.value[fid]
-                    val cachedDurationSec = SharedAudioPlayerEngine.trackDurations.value[fid]
-                        ?.takeIf { it > 0L }
-                        ?.div(1000L)
-                    val resolvedTitle = post.title?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: cachedMeta?.title
-                        ?: post.fileName?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: post.caption?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: result.displayName
-                    val resolvedPerformer = post.performer?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: cachedMeta?.performer
+                )
+                when (result) {
+                    is DownloadResult.Success -> {
+                        val savedFile = result.savedFile ?: targetFile
+                        val latestMeta = SharedAudioPlayerEngine.trackMetadata.value[fid]
+                        val finalTitle = when (post.type) {
+                            PostType.AUDIO -> post.resolveAudioTitle(latestMeta?.title ?: cachedMeta?.title, fallbackLabel)
+                            else -> resolvedTitle
+                        }
+                        val finalPerformer = post.resolveAudioPerformer(latestMeta?.performer ?: cachedMeta?.performer)
+                        val cachedDurationSec = SharedAudioPlayerEngine.trackDurations.value[fid]
+                            ?.takeIf { it > 0L }
+                            ?.div(1000L)
 
-                    downloadRepository.saveRecord(
-                        DownloadedMediaItem(
-                            fileId = fid,
-                            localFileName = result.displayName,
-                            localPath = savedFile.absolutePath,
-                            displayTitle = resolvedTitle,
-                            performer = resolvedPerformer,
-                            caption = post.caption,
-                            postType = post.type,
-                            mimeType = result.resolvedMimeType ?: post.mimeType,
-                            fileSize = result.bytesWritten.takeIf { it > 0L } ?: savedFile.length(),
-                            durationSeconds = post.durationSeconds ?: cachedDurationSec,
-                            downloadedAtMillis = System.currentTimeMillis()
+                        downloadRepository.saveRecord(
+                            DownloadedMediaItem(
+                                fileId = fid,
+                                sequenceNumber = seqNumber,
+                                localFileName = savedFile.name,
+                                localPath = savedFile.absolutePath,
+                                displayTitle = finalTitle,
+                                performer = finalPerformer,
+                                caption = post.caption,
+                                postType = post.type,
+                                mimeType = result.resolvedMimeType ?: post.mimeType,
+                                fileSize = result.bytesWritten.takeIf { it > 0L } ?: savedFile.length(),
+                                durationSeconds = post.durationSeconds ?: cachedDurationSec,
+                                downloadedAtMillis = System.currentTimeMillis()
+                            )
                         )
-                    )
-                    _downloadStates.update {
-                        it + (fid to DownloadProgressState(
-                            inProgress = false,
-                            completedName = resolvedTitle
-                        ))
+                        _downloadStates.update {
+                            it + (fid to DownloadProgressState(
+                                inProgress = false,
+                                completedName = finalTitle
+                            ))
+                        }
+                        postSnackbar(strings.downloadedToast)
                     }
-                    postSnackbar(strings.downloadedToast)
-                }
-                DownloadResult.MissingToken -> {
-                    _downloadStates.update {
-                        it + (fid to DownloadProgressState(error = strings.botTokenMissingBanner))
+                    DownloadResult.MissingToken -> {
+                        _downloadStates.update {
+                            it + (fid to DownloadProgressState(error = strings.botTokenMissingBanner))
+                        }
+                        postSnackbar(strings.botTokenMissingBanner)
                     }
-                    postSnackbar(strings.botTokenMissingBanner)
-                }
-                DownloadResult.FileTooBig -> {
-                    _downloadStates.update {
-                        it + (fid to DownloadProgressState(error = strings.fileTooBig20Mb))
+                    DownloadResult.FileTooBig -> {
+                        _downloadStates.update {
+                            it + (fid to DownloadProgressState(error = strings.fileTooBig20Mb))
+                        }
+                        postSnackbar(strings.fileTooBig20Mb)
                     }
-                    postSnackbar(strings.fileTooBig20Mb)
-                }
-                DownloadResult.Gone410 -> {
-                    _downloadStates.update {
-                        it + (fid to DownloadProgressState(error = strings.mediaGone410))
+                    DownloadResult.Gone410 -> {
+                        _downloadStates.update {
+                            it + (fid to DownloadProgressState(error = strings.mediaGone410))
+                        }
+                        postSnackbar(strings.mediaGone410)
                     }
-                    postSnackbar(strings.mediaGone410)
-                }
-                is DownloadResult.Error -> {
-                    _downloadStates.update {
-                        it + (fid to DownloadProgressState(error = result.message))
+                    is DownloadResult.Error -> {
+                        _downloadStates.update {
+                            it + (fid to DownloadProgressState(error = result.message))
+                        }
+                        postSnackbar(result.message)
                     }
-                    postSnackbar(result.message)
                 }
+            } catch (e: CancellationException) {
+                _downloadStates.update { it - fid }
+                throw e
+            } finally {
+                activeDownloadJobs.remove(fid)
             }
+        }
+        activeDownloadJobs[fid] = job
+    }
+
+    fun cancelDownload(fileId: String, strings: AppStrings) {
+        val job = activeDownloadJobs.remove(fileId)
+        val wasDownloading = job != null || _downloadStates.value[fileId]?.inProgress == true
+        job?.cancel()
+        _downloadStates.update { it - fileId }
+        if (wasDownloading) {
+            postSnackbar(strings.downloadCancelledToast)
         }
     }
 

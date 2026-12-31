@@ -18,6 +18,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.BotRepository
 import com.example.data.InAppDownloadRepository
 import com.example.data.PreferencesRepository
+import com.example.media.SharedAudioPlayerEngine
 import com.example.media.TelegramMediaService
 import com.example.ui.MenuHubViewModel
 import com.example.ui.appStrings
@@ -28,6 +29,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SharedAudioPlayerEngine.initialize(applicationContext)
         enableEdgeToEdge()
         setContent {
             TelegramMenuHubApp(

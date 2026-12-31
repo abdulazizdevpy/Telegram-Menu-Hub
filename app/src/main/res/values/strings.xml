@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">المكتبة الصوتية</string>
+    <string name="playback_notification_channel_name">مشغل الصوت</string>
 </resources>

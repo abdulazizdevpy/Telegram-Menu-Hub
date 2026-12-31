@@ -9,7 +9,11 @@ import android.provider.MediaStore
 import com.example.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
@@ -361,7 +365,15 @@ class TelegramMediaService(
         val safeMime = mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(safeFileName)
         val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
 
+        var activeCall: Call? = null
+        val completionHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { activeCall?.cancel() }
+            }
+        }
+
         try {
+            currentCoroutineContext().ensureActive()
             targetFile.parentFile?.mkdirs()
 
             fun openDownloadCall(url: String) = streamingOkHttpClient.newCall(
@@ -370,11 +382,12 @@ class TelegramMediaService(
                     .header("Cache-Control", "public, max-age=3600")
                     .get()
                     .build()
-            ).execute()
+            ).also { activeCall = it }.execute()
 
             var response = openDownloadCall(ready.streamUrl)
             if (response.code == 404) {
                 response.close()
+                currentCoroutineContext().ensureActive()
                 filePathCache.remove(fileId)
                 resolved = resolveStreamUrl(fileId = fileId, verifyWithHead = false)
                 ready = when (resolved) {
@@ -404,6 +417,7 @@ class TelegramMediaService(
                     body.byteStream().use { input ->
                         val buffer = ByteArray(16 * 1024)
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val count = input.read(buffer)
                             if (count == -1) break
                             out.write(buffer, 0, count)
@@ -414,6 +428,7 @@ class TelegramMediaService(
                     }
                 }
 
+                currentCoroutineContext().ensureActive()
                 if (targetFile.exists()) targetFile.delete()
                 if (!tempFile.renameTo(targetFile)) {
                     tempFile.copyTo(targetFile, overwrite = true)
@@ -429,11 +444,16 @@ class TelegramMediaService(
                 )
             }
         } catch (e: CancellationException) {
+            runCatching { activeCall?.cancel() }
             runCatching { if (tempFile.exists()) tempFile.delete() }
             throw e
         } catch (e: Exception) {
             runCatching { if (tempFile.exists()) tempFile.delete() }
+            // If the coroutine was cancelled while OkHttp was reading, surface CancellationException cleanly
+            currentCoroutineContext().ensureActive()
             DownloadResult.Error(e.localizedMessage ?: "Download failed")
+        } finally {
+            completionHandle?.dispose()
         }
     }
 

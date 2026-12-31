@@ -84,7 +84,8 @@ fun PostCardItem(
     onPlayTracked: (BotPost) -> Unit,
     onDownloadClick: (BotPost) -> Unit,
     modifier: Modifier = Modifier,
-    savedDownload: DownloadedMediaItem? = null
+    savedDownload: DownloadedMediaItem? = null,
+    onCancelDownload: (BotPost) -> Unit = {}
 ) {
     val fileId = post.fileId
     val localFileUri = savedDownload?.file?.takeIf { it.exists() && it.length() > 0L }?.let {
@@ -116,7 +117,8 @@ fun PostCardItem(
             onDownloadClick = { onDownloadClick(post) },
             modifier = modifier,
             localFileUri = localFileUri,
-            isSavedInApp = isSavedInApp
+            isSavedInApp = isSavedInApp,
+            onCancelDownload = { onCancelDownload(post) }
         )
         PostType.AUDIO -> CloudAudioPlayerCard(
             post = post,
@@ -131,7 +133,8 @@ fun PostCardItem(
             onDownloadClick = { onDownloadClick(post) },
             modifier = modifier,
             localFileUri = localFileUri,
-            isSavedInApp = isSavedInApp
+            isSavedInApp = isSavedInApp,
+            onCancelDownload = { onCancelDownload(post) }
         )
         PostType.VOICE -> CloudAudioPlayerCard(
             post = post,
@@ -146,7 +149,8 @@ fun PostCardItem(
             onDownloadClick = { onDownloadClick(post) },
             modifier = modifier,
             localFileUri = localFileUri,
-            isSavedInApp = isSavedInApp
+            isSavedInApp = isSavedInApp,
+            onCancelDownload = { onCancelDownload(post) }
         )
         PostType.DOCUMENT -> DocumentPostCard(
             post = post,
@@ -154,6 +158,7 @@ fun PostCardItem(
             isSavedInApp = isSavedInApp,
             strings = strings,
             onDownloadClick = { onDownloadClick(post) },
+            onCancelDownload = { onCancelDownload(post) },
             modifier = modifier
         )
         PostType.STICKER -> StickerPostCard(
@@ -366,10 +371,12 @@ private fun DocumentPostCard(
     isSavedInApp: Boolean,
     strings: AppStrings,
     onDownloadClick: () -> Unit,
+    onCancelDownload: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val fileName = post.fileName?.takeIf { it.isNotBlank() } ?: strings.documentLabel
     val ext = fileName.substringAfterLast('.', "FILE").uppercase().take(4)
+    val isDownloading = downloadState?.inProgress == true
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -426,24 +433,31 @@ private fun DocumentPostCard(
                 }
 
                 Button(
-                    onClick = onDownloadClick,
-                    enabled = downloadState?.inProgress != true,
+                    onClick = if (isDownloading) onCancelDownload else onDownloadClick,
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
+                        containerColor = if (isDownloading) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primary,
+                        contentColor = if (isDownloading) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimary
                     ),
                     modifier = Modifier.testTag("download_doc_${post.fileId.orEmpty().take(8)}")
                 ) {
                     Icon(
-                        imageVector = if (isSavedInApp) Icons.Filled.DownloadDone else Icons.Filled.Download,
-                        contentDescription = if (isSavedInApp) strings.savedInAppBadge else strings.download,
+                        imageVector = when {
+                            isDownloading -> Icons.Outlined.Close
+                            isSavedInApp -> Icons.Filled.DownloadDone
+                            else -> Icons.Filled.Download
+                        },
+                        contentDescription = when {
+                            isDownloading -> strings.cancelDownload
+                            isSavedInApp -> strings.savedInAppBadge
+                            else -> strings.download
+                        },
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = when {
-                            downloadState?.inProgress == true -> strings.downloading
+                            isDownloading -> strings.cancelShort
                             isSavedInApp -> strings.savedInAppBadge
                             else -> strings.download
                         },
@@ -454,7 +468,8 @@ private fun DocumentPostCard(
 
             DownloadProgressBarSection(
                 downloadState = downloadState,
-                strings = strings
+                strings = strings,
+                onCancelDownload = onCancelDownload
             )
 
             if (!post.caption.isNullOrBlank()) {

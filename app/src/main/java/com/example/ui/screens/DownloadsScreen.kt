@@ -117,6 +117,7 @@ fun InAppDownloadsContent(
     strings: AppStrings,
     onBack: () -> Unit,
     onDeleteItem: (DownloadedMediaItem) -> Unit,
+    onAudioPlayTriggered: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -186,7 +187,7 @@ fun InAppDownloadsContent(
                         strings = strings,
                         onRequestResolve = {},
                         onRetryResolve = {},
-                        onPlayTracked = {},
+                        onPlayTracked = onAudioPlayTriggered,
                         onDownloadClick = {},
                         localFileUri = localUri,
                         isSavedInApp = true,
@@ -265,12 +266,22 @@ private fun SavedDocumentCard(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = item.displayTitle,
+                    text = item.numberedTitle,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (!item.performer.isNullOrBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = item.performer,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = listOfNotNull(

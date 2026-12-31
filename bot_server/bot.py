@@ -604,11 +604,7 @@ async def send_post(update, context, post, show_management=False, user_id=None):
             context.user_data["last_post_message_id"] = message.message_id
 
         if show_management and bot_manager.is_admin(user_id) and message:
-            keyboard = [[
-                InlineKeyboardButton("📝 Edit", callback_data=f"edit_post_{message.message_id}"),
-                InlineKeyboardButton("🗑 Delete", callback_data=f"delete_post_{message.message_id}"),
-            ]]
-            reply_markup = InlineKeyboardMarkup(keyboard)
+            reply_markup = build_post_management_keyboard(post, message.message_id)
             try:
                 await message.edit_reply_markup(reply_markup=reply_markup)
                 context.user_data[f"post_{message.message_id}"] = post
@@ -622,13 +618,24 @@ async def send_post(update, context, post, show_management=False, user_id=None):
         return None
 
 
+def build_post_management_keyboard(post, message_id):
+    keyboard = [[
+        InlineKeyboardButton("📝 Edit", callback_data=f"edit_post_{message_id}"),
+        InlineKeyboardButton("🗑 Delete", callback_data=f"delete_post_{message_id}"),
+    ]]
+    if post.get("type") == "audio":
+        title_label = "🏷️ عنوان التطبيق ✅" if post.get("app_title") else "🏷️ إضافة عنوان (للتطبيق)"
+        performer_label = "🎙️ مؤدي التطبيق ✅" if post.get("app_performer") else "🎙️ إضافة مؤدي (للتطبيق)"
+        keyboard.append([
+            InlineKeyboardButton(title_label, callback_data=f"app_title_{message_id}"),
+            InlineKeyboardButton(performer_label, callback_data=f"app_performer_{message_id}"),
+        ])
+    return InlineKeyboardMarkup(keyboard)
+
+
 async def show_post_management(update, context, post, message_id, user_id=None):
     try:
-        keyboard = [[
-            InlineKeyboardButton("📝 Edit", callback_data=f"edit_post_{message_id}"),
-            InlineKeyboardButton("🗑 Delete", callback_data=f"delete_post_{message_id}"),
-        ]]
-        reply_markup = InlineKeyboardMarkup(keyboard)
+        reply_markup = build_post_management_keyboard(post, message_id)
         context.user_data[f"post_{message_id}"] = post
         msg = await update.message.reply_text("🛠 Manage", reply_markup=reply_markup)
         track_management_message(context, msg.message_id)
@@ -2211,12 +2218,146 @@ async def handle_callback_query(update, context):
             await handle_delete_post(update, context, data, user_id=user_id)
         elif data.startswith("edit_post_"):
             await handle_edit_post_callback(update, context, data, user_id=user_id)
+        elif data.startswith("app_title_"):
+            await handle_edit_app_audio_meta_callback(update, context, data, field="app_title", user_id=user_id)
+        elif data.startswith("app_performer_"):
+            await handle_edit_app_audio_meta_callback(update, context, data, field="app_performer", user_id=user_id)
         elif data.startswith("confirm_delete_"):
             await execute_delete_post(update, context, data, user_id=user_id)
-        elif data == "cancel_delete":
-            await cancel_delete(update, context, user_id=user_id)
+        elif data == "cancel_delete" or data.startswith("cancel_delete_"):
+            await cancel_delete(update, context, data=data, user_id=user_id)
     except Exception as e:
         logger.exception(f"Error handling callback query: {e}")
+
+
+async def handle_edit_app_audio_meta_callback(update, context, data, field, user_id=None):
+    if user_id is None:
+        user_id = update.effective_user.id
+    try:
+        prefix = "app_title_" if field == "app_title" else "app_performer_"
+        post_id = data.replace(prefix, "", 1)
+        post_to_edit = context.user_data.get(f"post_{post_id}")
+        if not post_to_edit:
+            await update.callback_query.answer("❌ الملف غير موجود، أعد فتح الزر", show_alert=True)
+            return
+        if post_to_edit.get("type") != "audio":
+            await update.callback_query.answer("⚠️ هذه الميزة خاصة بالملفات الصوتية فقط", show_alert=True)
+            return
+
+        state = bot_manager.get_user_state(user_id)
+        state.current_action = "editing_app_title" if field == "app_title" else "editing_app_performer"
+        state.editing_post = post_to_edit
+        state.temp_data = {
+            "meta_field": field,
+            "meta_post_id": post_id,
+            "meta_chat_id": update.callback_query.message.chat_id,
+            "meta_msg_id": update.callback_query.message.message_id,
+        }
+        bot_manager.mark_dirty()
+
+        current_val = post_to_edit.get(field)
+        if field == "app_title":
+            prompt = "🏷️ أرسل العنوان الذي سيظهر في التطبيق فقط لهذا الملف الصوتي:"
+            if current_val:
+                prompt += f"\n\nالعنوان الحالي للتطبيق: {current_val}"
+            else:
+                default_val = post_to_edit.get("title") or post_to_edit.get("file_name") or "غير محدد"
+                prompt += f"\n(حالياً غير مضاف — يعرض التطبيق عنوان الملف: {default_val})"
+        else:
+            prompt = "🎙️ أرسل اسم المؤدي الذي سيظهر في التطبيق فقط لهذا الملف الصوتي:"
+            if current_val:
+                prompt += f"\n\nالمؤدي الحالي للتطبيق: {current_val}"
+            else:
+                default_val = post_to_edit.get("performer") or "غير محدد"
+                prompt += f"\n(حالياً غير مضاف — يعرض التطبيق مؤدي الملف: {default_val})"
+
+        buttons_row = [KeyboardButton("🚫 إلغاء")]
+        if current_val:
+            buttons_row.insert(0, KeyboardButton("🗑 مسح القيمة"))
+        reply_markup = ReplyKeyboardMarkup([buttons_row], resize_keyboard=True)
+        await update.callback_query.message.reply_text(prompt, reply_markup=reply_markup)
+    except Exception as e:
+        logger.exception(f"Error starting app audio metadata edit: {e}")
+        await update.callback_query.answer("❌ Error", show_alert=True)
+
+
+async def handle_edit_app_audio_meta(update, context, user_id=None):
+    if user_id is None:
+        user_id = update.effective_user.id
+    try:
+        text = (update.message.text or "").strip() if update.message and update.message.text else ""
+        state = bot_manager.get_user_state(user_id)
+        field = (state.temp_data or {}).get("meta_field") or (
+            "app_title" if state.current_action == "editing_app_title" else "app_performer"
+        )
+        post_id = (state.temp_data or {}).get("meta_post_id")
+        meta_chat_id = (state.temp_data or {}).get("meta_chat_id")
+        meta_msg_id = (state.temp_data or {}).get("meta_msg_id")
+
+        if text in ["🚫 إلغاء", "🚫 Cancel", "🚫 Cancel Input", "🚫 Cancel Edit Post"]:
+            state.current_action = None
+            state.editing_post = None
+            state.temp_data = {}
+            bot_manager.mark_dirty()
+            await send_post_editor_keyboard(update, context, user_id=user_id)
+            return
+
+        if not text:
+            await send_temp_message(update, context, "⚠️ أرسل نصاً صحيحاً أو اضغط إلغاء")
+            return
+
+        old_post = state.editing_post
+        if not old_post:
+            state.current_action = None
+            state.temp_data = {}
+            bot_manager.mark_dirty()
+            await send_temp_message(update, context, "❌ لم يتم العثور على الملف الصوتي")
+            await send_post_editor_keyboard(update, context, user_id=user_id)
+            return
+
+        updated_post = dict(old_post)
+        cleared = text == "🗑 مسح القيمة"
+        if cleared:
+            updated_post.pop(field, None)
+        else:
+            updated_post[field] = text
+
+        if bot_manager.find_and_update_post(old_post, updated_post):
+            state.current_action = None
+            state.editing_post = None
+            state.temp_data = {}
+            if post_id:
+                context.user_data[f"post_{post_id}"] = updated_post
+            bot_manager.flush()
+
+            if meta_chat_id and meta_msg_id and post_id:
+                try:
+                    await context.bot.edit_message_reply_markup(
+                        chat_id=meta_chat_id,
+                        message_id=meta_msg_id,
+                        reply_markup=build_post_management_keyboard(updated_post, post_id),
+                    )
+                except Exception:
+                    pass
+
+            if cleared:
+                confirm = "✅ تم المسح — سيعرض التطبيق بيانات الملف الأصلية"
+            elif field == "app_title":
+                confirm = f"✅ تم حفظ عنوان التطبيق:\n{text}"
+            else:
+                confirm = f"✅ تم حفظ مؤدي التطبيق:\n{text}"
+            await update.message.reply_text(confirm)
+            await send_post_editor_keyboard(update, context, user_id=user_id)
+        else:
+            state.current_action = None
+            state.editing_post = None
+            state.temp_data = {}
+            bot_manager.mark_dirty()
+            await send_temp_message(update, context, "❌ تعذر تحديث الملف")
+            await send_post_editor_keyboard(update, context, user_id=user_id)
+    except Exception as e:
+        logger.exception(f"Error in handle_edit_app_audio_meta: {e}")
+        await send_temp_message(update, context, "❌ Error")
 
 
 async def handle_delete_post(update, context, data, user_id=None):
@@ -2228,7 +2369,7 @@ async def handle_delete_post(update, context, data, user_id=None):
             return
         keyboard = [[
             InlineKeyboardButton("✅ Yes", callback_data=f"confirm_delete_{post_id}"),
-            InlineKeyboardButton("🚫 No", callback_data="cancel_delete"),
+            InlineKeyboardButton("🚫 No", callback_data=f"cancel_delete_{post_id}"),
         ]]
         reply_markup = InlineKeyboardMarkup(keyboard)
         await update.callback_query.edit_message_reply_markup(reply_markup=reply_markup)
@@ -2282,16 +2423,21 @@ async def execute_delete_post(update, context, data, user_id=None):
         await update.callback_query.answer("❌ Error", show_alert=True)
 
 
-async def cancel_delete(update, context, user_id=None):
+async def cancel_delete(update, context, data="cancel_delete", user_id=None):
+    post_id = data.replace("cancel_delete_", "", 1) if data.startswith("cancel_delete_") else None
+    if post_id and f"post_{post_id}" in context.user_data:
+        post = context.user_data[f"post_{post_id}"]
+        await update.callback_query.edit_message_reply_markup(
+            reply_markup=build_post_management_keyboard(post, post_id)
+        )
+        return
     for key in context.user_data:
         if key.startswith("post_"):
-            post_id = key.replace("post_", "")
-            keyboard = [[
-                InlineKeyboardButton("📃 Edit", callback_data=f"edit_post_{post_id}"),
-                InlineKeyboardButton("🗑 Delete", callback_data=f"delete_post_{post_id}"),
-            ]]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-            await update.callback_query.edit_message_reply_markup(reply_markup=reply_markup)
+            fallback_id = key.replace("post_", "")
+            post = context.user_data[key]
+            await update.callback_query.edit_message_reply_markup(
+                reply_markup=build_post_management_keyboard(post, fallback_id)
+            )
             return
     try:
         await update.callback_query.message.delete()
@@ -2445,6 +2591,9 @@ async def handle_message(update, context):
                 return
             if current_action == "editing_post":
                 await handle_edit_post(update, context, user_id=user_id)
+                return
+            if current_action in ["editing_app_title", "editing_app_performer"]:
+                await handle_edit_app_audio_meta(update, context, user_id=user_id)
                 return
 
         if not is_admin:

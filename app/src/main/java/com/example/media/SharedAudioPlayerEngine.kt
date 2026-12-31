@@ -1,6 +1,10 @@
 package com.example.media
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.annotation.OptIn
@@ -24,6 +28,9 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.example.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,9 +44,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class AudioPlaybackSnapshot(
     val activeFileId: String? = null,
@@ -67,19 +77,27 @@ data class AudioTrackMetadata(
 @OptIn(UnstableApi::class)
 object SharedAudioPlayerEngine {
 
-    private const val MAX_CACHE_BYTES = 120L * 1024L * 1024L // 120 MB LRU disk cache
-    private const val PRELOAD_HEAD_BYTES = 256L * 1024L     // Preload first 256 KB per track
-    private const val MIN_CACHED_HEAD_BYTES = 32L * 1024L   // Considered ready once >= 32 KB cached
+    private const val MAX_CACHE_BYTES = 200L * 1024L * 1024L // 200 MB persistent LRU disk storage
+    private const val PRELOAD_HEAD_BYTES = 256L * 1024L     // Save opening 256 KB per track permanently
+    private const val MIN_CACHED_HEAD_BYTES = 32L * 1024L   // Considered cached once >= 32 KB stored
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val preloadSemaphore = Semaphore(permits = 3)
     private val activePreloads = ConcurrentHashMap.newKeySet<String>()
+    private val probedFileIds = ConcurrentHashMap.newKeySet<String>()
+    private val initialized = AtomicBoolean(false)
+    private val serviceBindingStarted = AtomicBoolean(false)
 
     @Volatile
+    private var appContextRef: Context? = null
+    @Volatile
     private var simpleCache: SimpleCache? = null
+    @Volatile
+    private var cachedArtworkBytes: ByteArray? = null
     private var cacheDataSourceFactory: CacheDataSource.Factory? = null
     private var exoPlayer: ExoPlayer? = null
     private var tickerJob: Job? = null
+    private var persistJob: Job? = null
 
     private val _playbackState = MutableStateFlow(AudioPlaybackSnapshot())
     val playbackState: StateFlow<AudioPlaybackSnapshot> = _playbackState.asStateFlow()
@@ -96,16 +114,49 @@ object SharedAudioPlayerEngine {
     private var currentStreamUrl: String? = null
     private val autoRetriedFileIds = mutableSetOf<String>()
 
+    /**
+     * Loads persisted startup head status, durations, and ID3 tags from internal storage once
+     * so previously cached tracks never repeat startup preloading or probing across app restarts.
+     */
+    fun initialize(context: Context) {
+        val appContext = context.applicationContext
+        appContextRef = appContext
+        if (!initialized.compareAndSet(false, true)) return
+
+        engineScope.launch(Dispatchers.IO) {
+            loadPersistedStartupIndex(appContext)
+        }
+    }
+
+    /**
+     * Returns true if this file's opening bytes and metadata were already persisted in app storage,
+     * allowing UI cards to avoid repeating Telegram URL resolution and head preloading.
+     */
+    fun isStartupAlreadySaved(fileId: String, needsMetadata: Boolean): Boolean {
+        if (fileId.isBlank()) return false
+        if (fileId !in _preloadedFileIds.value) return false
+        val hasDuration = (_trackDurations.value[fileId] ?: 0L) > 0L
+        val metaSatisfied = !needsMetadata || _trackMetadata.value[fileId] != null || (fileId in probedFileIds)
+        return hasDuration && metaSatisfied
+    }
+
+    fun getOrCreatePlayerForService(context: Context): ExoPlayer {
+        initialize(context)
+        return ensurePlayer(context, TelegramMediaService())
+    }
+
     @Synchronized
     private fun ensureCacheFactory(
         context: Context,
         mediaService: TelegramMediaService
     ): CacheDataSource.Factory {
+        initialize(context)
         cacheDataSourceFactory?.let { return it }
         val appContext = context.applicationContext
-        val cacheDir = File(appContext.cacheDir, "audio_library_cache").apply { mkdirs() }
+        // Store opening segments in persistent filesDir (not volatile cacheDir) so Android won't wipe them
+        val storageDir = File(appContext.filesDir, "audio_head_storage").apply { mkdirs() }
         val cache = simpleCache ?: SimpleCache(
-            cacheDir,
+            storageDir,
             LeastRecentlyUsedCacheEvictor(MAX_CACHE_BYTES),
             StandaloneDatabaseProvider(appContext)
         ).also { simpleCache = it }
@@ -145,14 +196,26 @@ object SharedAudioPlayerEngine {
             .setMediaSourceFactory(DefaultMediaSourceFactory(factory))
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
 
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 val fileId = _playbackState.value.activeFileId
                 val dur = player.duration.takeIf { it > 0L }
-                if (fileId != null && dur != null) {
+                if (fileId != null && dur != null && _trackDurations.value[fileId] != dur) {
                     _trackDurations.update { it + (fileId to dur) }
+                    schedulePersistStartupIndex()
+                }
+                if (fileId != null && state == Player.STATE_READY) {
+                    val cache = simpleCache
+                    if (cache != null && cache.getCachedBytes(fileId, 0L, PRELOAD_HEAD_BYTES) >= MIN_CACHED_HEAD_BYTES) {
+                        if (fileId !in _preloadedFileIds.value) {
+                            _preloadedFileIds.update { it + fileId }
+                            schedulePersistStartupIndex()
+                        }
+                    }
                 }
                 _playbackState.update { cur ->
                     cur.copy(
@@ -183,6 +246,8 @@ object SharedAudioPlayerEngine {
                             performer = metaArtist ?: prev?.performer
                         ))
                     }
+                    probedFileIds.add(fileId)
+                    schedulePersistStartupIndex()
                 }
             }
 
@@ -241,11 +306,12 @@ object SharedAudioPlayerEngine {
 
         val alreadyCached = cache.getCachedBytes(fileId, 0L, PRELOAD_HEAD_BYTES) >= MIN_CACHED_HEAD_BYTES
         val needsDuration = knownDurationMs <= 0L && (_trackDurations.value[fileId] ?: 0L) <= 0L
-        val needsMetadata = extractId3Metadata && _trackMetadata.value[fileId] == null
+        val needsMetadata = extractId3Metadata && _trackMetadata.value[fileId] == null && (fileId !in probedFileIds)
 
         if (alreadyCached) {
             if (fileId !in _preloadedFileIds.value) {
                 _preloadedFileIds.update { it + fileId }
+                schedulePersistStartupIndex()
             }
             if (!needsDuration && !needsMetadata) return
         }
@@ -254,7 +320,9 @@ object SharedAudioPlayerEngine {
 
         // Fast path for files saved inside the app (file:// URI): zero network, instant local probe
         if (streamUrl.startsWith("file://", ignoreCase = true)) {
-            _preloadedFileIds.update { it + fileId }
+            if (fileId !in _preloadedFileIds.value) {
+                _preloadedFileIds.update { it + fileId }
+            }
             if (needsDuration || needsMetadata) {
                 engineScope.launch(Dispatchers.IO) {
                     try {
@@ -275,6 +343,8 @@ object SharedAudioPlayerEngine {
                                 }
                             }
                         }
+                        probedFileIds.add(fileId)
+                        schedulePersistStartupIndex()
                     } finally {
                         activePreloads.remove(fileId)
                     }
@@ -350,6 +420,9 @@ object SharedAudioPlayerEngine {
                             }
                         }
                     }
+
+                    probedFileIds.add(fileId)
+                    schedulePersistStartupIndex()
                 }
             } catch (_: Exception) {
                 // Preloading is best-effort; active playback still streams cleanly on demand
@@ -376,18 +449,84 @@ object SharedAudioPlayerEngine {
     }
 
     /**
+     * Ensures the background MediaSessionService is started & connected so audio keeps playing
+     * when the app is backgrounded or closed, with a live player notification in the status bar.
+     */
+    private fun ensurePlaybackServiceConnected(context: Context) {
+        val appContext = context.applicationContext
+        runCatching {
+            appContext.startService(Intent(appContext, AudioPlaybackService::class.java))
+        }
+        if (serviceBindingStarted.compareAndSet(false, true)) {
+            runCatching {
+                val token = SessionToken(
+                    appContext,
+                    ComponentName(appContext, AudioPlaybackService::class.java)
+                )
+                MediaController.Builder(appContext, token).buildAsync()
+            }.onFailure {
+                serviceBindingStarted.set(false)
+            }
+        }
+    }
+
+    private fun buildNotificationMetadata(
+        context: Context,
+        title: String?,
+        performer: String?
+    ): MediaMetadata {
+        val builder = MediaMetadata.Builder()
+        val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: "المكتبة الصوتية"
+        builder.setTitle(cleanTitle)
+        builder.setDisplayTitle(cleanTitle)
+        val cleanPerformer = performer?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanPerformer != null) {
+            builder.setArtist(cleanPerformer)
+            builder.setSubtitle(cleanPerformer)
+        }
+        getOrLoadArtworkBytes(context)?.let { art ->
+            builder.setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+        }
+        return builder.build()
+    }
+
+    private fun getOrLoadArtworkBytes(context: Context): ByteArray? {
+        cachedArtworkBytes?.let { return it }
+        return runCatching {
+            val bitmap = BitmapFactory.decodeResource(
+                context.applicationContext.resources,
+                R.drawable.ic_audio_library_custom
+            ) ?: return null
+            val scaled = if (bitmap.width > 384 || bitmap.height > 384) {
+                Bitmap.createScaledBitmap(bitmap, 384, 384, true).also {
+                    if (it !== bitmap) bitmap.recycle()
+                }
+            } else {
+                bitmap
+            }
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.PNG, 90, out)
+            scaled.recycle()
+            out.toByteArray().also { cachedArtworkBytes = it }
+        }.getOrNull()
+    }
+
+    /**
      * Toggles play/pause for [fileId]. Switching tracks reuses the single warm ExoPlayer and
-     * immediately reads preloaded bytes from SimpleCache (or direct local file for in-app downloads)
-     * for near-zero startup latency.
+     * immediately reads preloaded bytes from persistent storage (or direct local file for in-app
+     * downloads) for near-zero startup latency, while keeping playback alive via AudioPlaybackService.
      */
     fun togglePlayPause(
         context: Context,
         mediaService: TelegramMediaService,
         fileId: String,
         streamUrl: String,
-        speed: Float = 1.0f
+        speed: Float = 1.0f,
+        title: String? = null,
+        performer: String? = null
     ) {
         val player = ensurePlayer(context, mediaService)
+        ensurePlaybackServiceConnected(context)
         val cur = _playbackState.value
 
         if (cur.activeFileId == fileId && currentStreamUrl == streamUrl && cur.errorFileId != fileId) {
@@ -421,6 +560,7 @@ object SharedAudioPlayerEngine {
         val isLocalFile = streamUrl.startsWith("file://", ignoreCase = true)
         val isPreloaded = isLocalFile || (fileId in _preloadedFileIds.value)
         val knownDuration = _trackDurations.value[fileId] ?: 0L
+        val metadata = buildNotificationMetadata(context, title, performer)
 
         _playbackState.value = AudioPlaybackSnapshot(
             activeFileId = fileId,
@@ -437,13 +577,20 @@ object SharedAudioPlayerEngine {
 
         if (isLocalFile) {
             val localFactory = DefaultDataSource.Factory(context.applicationContext)
+            val localItem = MediaItem.Builder()
+                .setUri(streamUrl)
+                .setMediaId(fileId)
+                .setMediaMetadata(metadata)
+                .build()
             val localSource = ProgressiveMediaSource.Factory(localFactory)
-                .createMediaSource(MediaItem.fromUri(streamUrl))
+                .createMediaSource(localItem)
             player.setMediaSource(localSource)
         } else {
             val mediaItem = MediaItem.Builder()
                 .setUri(streamUrl)
+                .setMediaId(fileId)
                 .setCustomCacheKey(fileId)
+                .setMediaMetadata(metadata)
                 .build()
             player.setMediaItem(mediaItem)
         }
@@ -462,7 +609,9 @@ object SharedAudioPlayerEngine {
         fileId: String,
         streamUrl: String?,
         fraction: Float,
-        speed: Float = 1.0f
+        speed: Float = 1.0f,
+        title: String? = null,
+        performer: String? = null
     ) {
         val clamped = fraction.coerceIn(0f, 1f)
         val cur = _playbackState.value
@@ -476,12 +625,95 @@ object SharedAudioPlayerEngine {
                 _playbackState.update { it.copy(positionMs = targetMs) }
             }
         } else if (!streamUrl.isNullOrBlank()) {
-            togglePlayPause(context, mediaService, fileId, streamUrl, speed)
+            togglePlayPause(context, mediaService, fileId, streamUrl, speed, title, performer)
             val dur = _trackDurations.value[fileId] ?: 0L
             if (dur > 0L) {
                 val targetMs = (clamped * dur).toLong()
                 exoPlayer?.seekTo(targetMs)
                 _playbackState.update { it.copy(positionMs = targetMs) }
+            }
+        }
+    }
+
+    private fun getMetadataIndexFile(context: Context): File {
+        val dir = File(context.applicationContext.filesDir, "offline_cache").apply { mkdirs() }
+        return File(dir, "audio_head_meta.json")
+    }
+
+    private fun loadPersistedStartupIndex(context: Context) {
+        runCatching {
+            val file = getMetadataIndexFile(context)
+            if (!file.exists() || file.length() <= 0L) return
+            val root = JSONObject(file.readText(Charsets.UTF_8))
+            val durations = mutableMapOf<String, Long>()
+            val metadata = mutableMapOf<String, AudioTrackMetadata>()
+            val preloaded = mutableSetOf<String>()
+
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val fid = keys.next()
+                val obj = root.optJSONObject(fid) ?: continue
+                val dur = obj.optLong("duration_ms", 0L)
+                if (dur > 0L) durations[fid] = dur
+                val t = obj.optString("title", "").takeIf { it.isNotBlank() }
+                val p = obj.optString("performer", "").takeIf { it.isNotBlank() }
+                if (t != null || p != null) {
+                    metadata[fid] = AudioTrackMetadata(title = t, performer = p)
+                }
+                if (obj.optBoolean("head_cached", false)) {
+                    preloaded.add(fid)
+                }
+                if (obj.optBoolean("probed", false)) {
+                    probedFileIds.add(fid)
+                }
+            }
+
+            if (durations.isNotEmpty()) {
+                _trackDurations.update { cur -> durations + cur }
+            }
+            if (metadata.isNotEmpty()) {
+                _trackMetadata.update { cur -> metadata + cur }
+            }
+            if (preloaded.isNotEmpty()) {
+                _preloadedFileIds.update { cur -> cur + preloaded }
+            }
+        }
+    }
+
+    private fun schedulePersistStartupIndex() {
+        val appContext = appContextRef ?: return
+        persistJob?.cancel()
+        persistJob = engineScope.launch(Dispatchers.IO) {
+            delay(400L)
+            persistStartupIndexNow(appContext)
+        }
+    }
+
+    @Synchronized
+    private fun persistStartupIndexNow(context: Context) {
+        runCatching {
+            val durations = _trackDurations.value
+            val metadata = _trackMetadata.value
+            val preloaded = _preloadedFileIds.value
+            val allIds = (durations.keys + metadata.keys + preloaded + probedFileIds)
+            val root = JSONObject()
+            for (fid in allIds) {
+                val obj = JSONObject()
+                durations[fid]?.takeIf { it > 0L }?.let { obj.put("duration_ms", it) }
+                metadata[fid]?.title?.takeIf { it.isNotBlank() }?.let { obj.put("title", it) }
+                metadata[fid]?.performer?.takeIf { it.isNotBlank() }?.let { obj.put("performer", it) }
+                if (fid in preloaded) obj.put("head_cached", true)
+                if (fid in probedFileIds) obj.put("probed", true)
+                if (obj.length() > 0) {
+                    root.put(fid, obj)
+                }
+            }
+            val target = getMetadataIndexFile(context)
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            tmp.writeText(root.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(root.toString(), Charsets.UTF_8)
+                tmp.delete()
             }
         }
     }

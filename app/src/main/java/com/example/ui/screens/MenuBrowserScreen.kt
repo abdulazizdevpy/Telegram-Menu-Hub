@@ -1,6 +1,12 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -101,6 +107,28 @@ fun MenuHubScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var isSearchExpanded by remember { mutableStateOf(false) }
     var showDownloadsScreen by remember { mutableStateOf(false) }
+    var notificationPermissionPrompted by remember { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Playback continues seamlessly regardless of notification permission result
+    }
+
+    val ensureNotificationPermissionIfNeeded = remember(context) {
+        {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationPermissionPrompted) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    notificationPermissionPrompted = true
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+    }
 
     // Dedicated Coil ImageLoader backed by our non-logging OkHttpClient
     val imageLoader = remember(context) {
@@ -234,6 +262,7 @@ fun MenuHubScreen(
                         onDeleteItem = { item ->
                             viewModel.deleteDownloadedMedia(item.fileId, strings)
                         },
+                        onAudioPlayTriggered = ensureNotificationPermissionIfNeeded,
                         modifier = Modifier.weight(1f)
                     )
                 } else when (val state = botDataState) {
@@ -332,9 +361,16 @@ fun MenuHubScreen(
                                                     onRetryResolve = { fid ->
                                                         viewModel.retryMediaResolution(fid)
                                                     },
-                                                    onPlayTracked = { },
+                                                    onPlayTracked = {
+                                                        ensureNotificationPermissionIfNeeded()
+                                                    },
                                                     onDownloadClick = {
                                                         viewModel.downloadMedia(context, it, strings)
+                                                    },
+                                                    onCancelDownload = { postToCancel ->
+                                                        postToCancel.fileId?.let { fid ->
+                                                            viewModel.cancelDownload(fid, strings)
+                                                        }
                                                     }
                                                 )
                                             }

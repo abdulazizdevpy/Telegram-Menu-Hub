@@ -5,10 +5,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -21,6 +21,7 @@ import java.security.MessageDigest
 
 data class DownloadedMediaItem(
     val fileId: String,
+    val sequenceNumber: Int = 0,
     val localFileName: String,
     val localPath: String,
     val displayTitle: String,
@@ -34,6 +35,12 @@ data class DownloadedMediaItem(
 ) {
     val file: File get() = File(localPath)
 
+    /**
+     * Numbered display title combining sequence number + title (e.g. "01 - سورة الفاتحة").
+     */
+    val numberedTitle: String
+        get() = InAppDownloadRepository.formatNumberedTitle(sequenceNumber, displayTitle)
+
     fun toBotPost(): BotPost = BotPost(
         type = postType,
         fileId = fileId,
@@ -43,14 +50,17 @@ data class DownloadedMediaItem(
         fileSize = fileSize.takeIf { it > 0L },
         performer = performer,
         title = displayTitle,
+        appTitle = numberedTitle,
+        appPerformer = performer,
         durationSeconds = durationSeconds
     )
 }
 
 /**
  * Manages files downloaded inside the application's private internal storage
- * (`filesDir/in_app_downloads/`) along with a persistent JSON index so saved audio,
- * video, and documents remain accessible and playable completely offline inside the app.
+ * (`filesDir/in_app_downloads/`) along with a persistent JSON index.
+ * Saved files are automatically named with sequential numbers + title + performer
+ * (e.g. `01 - العنوان - المؤدي.mp3`) and remain playable completely offline.
  */
 class InAppDownloadRepository(context: Context) {
 
@@ -77,7 +87,24 @@ class InAppDownloadRepository(context: Context) {
         }
     }
 
-    fun getTargetFile(fileId: String, preferredFileName: String?, fallbackExt: String = "bin"): File {
+    fun getNextSequenceNumber(): Int {
+        val current = _downloads.value
+        val maxSeq = current.maxOfOrNull { it.sequenceNumber } ?: 0
+        return (maxOf(maxSeq, current.size) + 1).coerceAtLeast(1)
+    }
+
+    /**
+     * Builds a clean, numbered filename in internal storage using sequence number, title,
+     * and performer (e.g. `01 - العنوان - المؤدي.mp3`).
+     */
+    fun getTargetFile(
+        fileId: String,
+        sequenceNumber: Int,
+        title: String,
+        performer: String?,
+        preferredFileName: String?,
+        fallbackExt: String = "bin"
+    ): File {
         if (!downloadsDir.exists()) downloadsDir.mkdirs()
         val ext = preferredFileName
             ?.substringAfterLast('.', "")
@@ -85,13 +112,20 @@ class InAppDownloadRepository(context: Context) {
             ?.filter { it.isLetterOrDigit() }
             ?.takeIf { it.length in 1..6 }
             ?: fallbackExt
-        val hash = sha256Short(fileId)
-        return File(downloadsDir, "media_${hash}.$ext")
+
+        val baseName = buildSavedBaseName(sequenceNumber, title, performer)
+        val primary = File(downloadsDir, "$baseName.$ext")
+        if (!primary.exists()) return primary
+
+        val hash = sha256Short(fileId).take(6)
+        return File(downloadsDir, "${baseName}_$hash.$ext")
     }
 
     suspend fun saveRecord(item: DownloadedMediaItem) = withContext(Dispatchers.IO) {
         ioMutex.withLock {
-            val updated = listOf(item) + _downloads.value.filterNot { it.fileId == item.fileId }
+            val assignedSeq = if (item.sequenceNumber > 0) item.sequenceNumber else getNextSequenceNumber()
+            val normalized = item.copy(sequenceNumber = assignedSeq)
+            val updated = listOf(normalized) + _downloads.value.filterNot { it.fileId == normalized.fileId }
             _downloads.value = updated
             writeIndexLocked(updated)
         }
@@ -129,6 +163,7 @@ class InAppDownloadRepository(context: Context) {
                     items.add(
                         DownloadedMediaItem(
                             fileId = obj.optString("file_id", ""),
+                            sequenceNumber = obj.optInt("sequence_number", 0),
                             localFileName = obj.optString("local_file_name", file.name),
                             localPath = localPath,
                             displayTitle = obj.optString("display_title", file.name),
@@ -146,11 +181,20 @@ class InAppDownloadRepository(context: Context) {
                         )
                     )
                 }
-                items.sortedByDescending { it.downloadedAtMillis }
+                // Backfill sequential numbers for any legacy records without sequence_number
+                val chronological = items.sortedBy { it.downloadedAtMillis }
+                var nextSeq = (chronological.maxOfOrNull { it.sequenceNumber } ?: 0) + 1
+                val normalized = chronological.map { item ->
+                    if (item.sequenceNumber > 0) {
+                        item
+                    } else {
+                        item.copy(sequenceNumber = nextSeq++)
+                    }
+                }
+                normalized.sortedByDescending { it.downloadedAtMillis }
             }.getOrDefault(emptyList())
 
             _downloads.value = parsed
-            // Keep index clean if any orphaned file entries were pruned
             if (indexFile.exists()) {
                 writeIndexLocked(parsed)
             }
@@ -164,6 +208,7 @@ class InAppDownloadRepository(context: Context) {
             items.forEach { item ->
                 val obj = JSONObject().apply {
                     put("file_id", item.fileId)
+                    put("sequence_number", item.sequenceNumber)
                     put("local_file_name", item.localFileName)
                     put("local_path", item.localPath)
                     put("display_title", item.displayTitle)
@@ -191,5 +236,34 @@ class InAppDownloadRepository(context: Context) {
     private fun sha256Short(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        fun formatSequencePrefix(sequenceNumber: Int): String =
+            if (sequenceNumber in 1..99) "%02d".format(sequenceNumber) else sequenceNumber.toString()
+
+        fun formatNumberedTitle(sequenceNumber: Int, title: String): String {
+            val clean = title.trim().ifEmpty { "ملف" }
+            if (sequenceNumber <= 0) return clean
+            val prefix = "${formatSequencePrefix(sequenceNumber)} - "
+            return if (clean.startsWith(prefix)) clean else "$prefix$clean"
+        }
+
+        fun buildSavedBaseName(sequenceNumber: Int, title: String, performer: String?): String {
+            val num = formatSequencePrefix(sequenceNumber.coerceAtLeast(1))
+            val safeTitle = sanitizeSegment(title).ifEmpty { "ملف" }.take(64)
+            val safePerformer = performer?.let { sanitizeSegment(it) }?.takeIf { it.isNotEmpty() }?.take(48)
+            return if (safePerformer != null) {
+                "$num - $safeTitle - $safePerformer"
+            } else {
+                "$num - $safeTitle"
+            }
+        }
+
+        private fun sanitizeSegment(raw: String): String =
+            raw.replace(Regex("[/\\\\:*?\"<>|\\r\\n\\t]+"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .trim('.')
     }
 }

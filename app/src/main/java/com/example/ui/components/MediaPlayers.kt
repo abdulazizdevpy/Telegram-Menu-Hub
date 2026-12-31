@@ -219,7 +219,8 @@ fun CloudAudioPlayerCard(
     modifier: Modifier = Modifier,
     localFileUri: String? = null,
     isSavedInApp: Boolean = !localFileUri.isNullOrBlank(),
-    onDeleteClick: (() -> Unit)? = null
+    onDeleteClick: (() -> Unit)? = null,
+    onCancelDownload: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val fileId = post.fileId.orEmpty()
@@ -244,17 +245,41 @@ fun CloudAudioPlayerCard(
     var playbackSpeed by remember(fileId) { mutableFloatStateOf(1.0f) }
     var dragFraction by remember(fileId) { mutableStateOf<Float?>(null) }
 
-    // Step 1: Resolve Telegram CDN URL as soon as card enters viewport (skipped when already saved locally!)
-    LaunchedEffect(fileId, localFileUri) {
-        if (fileId.isNotEmpty() && localFileUri.isNullOrBlank()) {
+    val cachedMeta = trackMetadata[fileId]
+    val audioTitle = if (isVoice) {
+        post.appTitle?.trim()?.takeIf { it.isNotEmpty() }
+            ?: post.title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: post.caption?.trim()?.takeIf { it.isNotEmpty() }
+            ?: strings.voiceMessage
+    } else {
+        post.resolveAudioTitle(
+            cachedTitle = cachedMeta?.title,
+            fallbackLabel = strings.audioLabel
+        )
+    }
+
+    val audioPerformer = if (isVoice) {
+        post.resolveAudioPerformer(null)
+    } else {
+        post.resolveAudioPerformer(cachedMeta?.performer)
+    }
+
+    val needsId3 = !isVoice && (
+        (post.appTitle.isNullOrBlank() && post.title.isNullOrBlank()) ||
+            (post.appPerformer.isNullOrBlank() && post.performer.isNullOrBlank())
+        )
+    val startupAlreadySaved = isSavedInApp || SharedAudioPlayerEngine.isStartupAlreadySaved(fileId, needsId3)
+
+    // Step 1: Resolve Telegram CDN URL on viewport entry ONLY if startup bytes/metadata aren't saved on disk yet
+    LaunchedEffect(fileId, localFileUri, startupAlreadySaved) {
+        if (fileId.isNotEmpty() && localFileUri.isNullOrBlank() && !startupAlreadySaved) {
             onRequestResolve()
         }
     }
 
-    // Step 2: Preload opening 256 KB into shared SimpleCache + resolve duration & tags in advance
-    LaunchedEffect(fileId, readyUrl, postDurationMs, resolvedFileSize) {
-        if (fileId.isNotEmpty() && !readyUrl.isNullOrBlank()) {
-            val needsId3 = !isVoice && (post.title.isNullOrBlank() || post.performer.isNullOrBlank())
+    // Step 2: Save opening 256 KB into persistent app storage + resolve duration & tags once
+    LaunchedEffect(fileId, readyUrl, postDurationMs, resolvedFileSize, startupAlreadySaved) {
+        if (fileId.isNotEmpty() && !readyUrl.isNullOrBlank() && !startupAlreadySaved) {
             SharedAudioPlayerEngine.preloadAudioHead(
                 context = context,
                 mediaService = mediaService,
@@ -277,7 +302,9 @@ fun CloudAudioPlayerCard(
                 mediaService = mediaService,
                 fileId = fileId,
                 streamUrl = readyUrl,
-                speed = playbackSpeed
+                speed = playbackSpeed,
+                title = audioTitle,
+                performer = audioPerformer
             )
         }
     }
@@ -296,25 +323,6 @@ fun CloudAudioPlayerCard(
             pendingPlay = true
             onRetryResolve()
         }
-    }
-
-    val cachedMeta = trackMetadata[fileId]
-    val audioTitle = if (isVoice) {
-        post.title?.trim()?.takeIf { it.isNotEmpty() }
-            ?: post.caption?.trim()?.takeIf { it.isNotEmpty() }
-            ?: strings.voiceMessage
-    } else {
-        post.title?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cachedMeta?.title
-            ?: post.fileName?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() }
-            ?: strings.audioLabel
-    }
-
-    val audioPerformer = if (isVoice) {
-        post.performer?.trim()?.takeIf { it.isNotEmpty() }
-    } else {
-        post.performer?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cachedMeta?.performer
     }
 
     val durationMs = when {
@@ -413,13 +421,16 @@ fun CloudAudioPlayerCard(
                                 if (size.width > 0) {
                                     val fraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
                                     if (!readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
+                                        onPlayTracked()
                                         SharedAudioPlayerEngine.seekToFraction(
                                             context = context,
                                             mediaService = mediaService,
                                             fileId = fileId,
                                             streamUrl = readyUrl,
                                             fraction = fraction,
-                                            speed = playbackSpeed
+                                            speed = playbackSpeed,
+                                            title = audioTitle,
+                                            performer = audioPerformer
                                         )
                                     } else {
                                         pendingPlay = true
@@ -440,13 +451,16 @@ fun CloudAudioPlayerCard(
                                     val target = dragFraction
                                     dragFraction = null
                                     if (target != null && !readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
+                                        onPlayTracked()
                                         SharedAudioPlayerEngine.seekToFraction(
                                             context = context,
                                             mediaService = mediaService,
                                             fileId = fileId,
                                             streamUrl = readyUrl,
                                             fraction = target,
-                                            speed = playbackSpeed
+                                            speed = playbackSpeed,
+                                            title = audioTitle,
+                                            performer = audioPerformer
                                         )
                                     }
                                 },
@@ -556,7 +570,9 @@ fun CloudAudioPlayerCard(
                                     mediaService = mediaService,
                                     fileId = fileId,
                                     streamUrl = readyUrl,
-                                    speed = playbackSpeed
+                                    speed = playbackSpeed,
+                                    title = audioTitle,
+                                    performer = audioPerformer
                                 )
                             } else {
                                 pendingPlay = true
@@ -641,7 +657,8 @@ fun CloudAudioPlayerCard(
                             downloadState = downloadState,
                             isSavedInApp = isSavedInApp,
                             strings = strings,
-                            onClick = onDownloadClick
+                            onClick = onDownloadClick,
+                            onCancelClick = onCancelDownload
                         )
                     }
                 }
@@ -649,7 +666,8 @@ fun CloudAudioPlayerCard(
 
             DownloadProgressBarSection(
                 downloadState = downloadState,
-                strings = strings
+                strings = strings,
+                onCancelDownload = onCancelDownload
             )
 
             val visibleAudioResolutionError = when {
@@ -702,7 +720,8 @@ fun CloudVideoPlayerCard(
     modifier: Modifier = Modifier,
     localFileUri: String? = null,
     isSavedInApp: Boolean = !localFileUri.isNullOrBlank(),
-    onDeleteClick: (() -> Unit)? = null
+    onDeleteClick: (() -> Unit)? = null,
+    onCancelDownload: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var streamStarted by remember(post.fileId) { mutableStateOf(false) }
@@ -736,7 +755,8 @@ fun CloudVideoPlayerCard(
         resolution
     }
     val hasResolutionError = effectiveResolution != null && effectiveResolution !is MediaResolutionResult.Ready
-    val videoTitle = post.title?.trim()?.takeIf { it.isNotEmpty() }
+    val videoTitle = post.appTitle?.trim()?.takeIf { it.isNotEmpty() }
+        ?: post.title?.trim()?.takeIf { it.isNotEmpty() }
         ?: post.fileName?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() }
         ?: post.caption?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
         ?: strings.videoLabel
@@ -968,14 +988,16 @@ fun CloudVideoPlayerCard(
                             downloadState = downloadState,
                             isSavedInApp = isSavedInApp,
                             strings = strings,
-                            onClick = onDownloadClick
+                            onClick = onDownloadClick,
+                            onCancelClick = onCancelDownload
                         )
                     }
                 }
 
                 DownloadProgressBarSection(
                     downloadState = downloadState,
-                    strings = strings
+                    strings = strings,
+                    onCancelDownload = onCancelDownload
                 )
 
                 MediaErrorBannerIfNeeded(
@@ -1160,7 +1182,8 @@ fun CloudAnimationCard(
 fun DownloadProgressBarSection(
     downloadState: DownloadProgressState?,
     strings: AppStrings,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCancelDownload: (() -> Unit)? = null
 ) {
     var lastActiveState by remember { mutableStateOf<DownloadProgressState?>(null) }
     if (downloadState?.inProgress == true) {
@@ -1224,8 +1247,29 @@ fun DownloadProgressBarSection(
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
+                if (onCancelDownload != null) {
+                    Spacer(Modifier.width(4.dp))
+                    TextButton(
+                        onClick = onCancelDownload,
+                        modifier = Modifier.testTag("cancel_download_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = strings.cancelDownload,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = strings.cancelShort,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
             if (hasKnownTotal && state.bytesRead > 0L) {
                 LinearProgressIndicator(
                     progress = { animatedFraction },
@@ -1257,19 +1301,35 @@ fun DownloadIconAction(
     downloadState: DownloadProgressState?,
     strings: AppStrings,
     onClick: () -> Unit,
-    isSavedInApp: Boolean = false
+    isSavedInApp: Boolean = false,
+    onCancelClick: (() -> Unit)? = null
 ) {
     val isDownloading = downloadState?.inProgress == true
     val isCompleted = isSavedInApp || (!isDownloading && !downloadState?.completedName.isNullOrBlank())
     IconButton(
-        onClick = onClick,
-        enabled = !isDownloading
+        onClick = {
+            if (isDownloading) {
+                onCancelClick?.invoke()
+            } else {
+                onClick()
+            }
+        },
+        enabled = !isDownloading || onCancelClick != null,
+        modifier = if (isDownloading) Modifier.testTag("cancel_download_icon") else Modifier
     ) {
         if (isDownloading) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(20.dp),
-                strokeWidth = 2.dp
-            )
+            Box(contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(24.dp),
+                    strokeWidth = 2.dp
+                )
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = strings.cancelDownload,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
         } else {
             Icon(
                 imageVector = if (isCompleted) Icons.Filled.DownloadDone else Icons.Filled.Download,

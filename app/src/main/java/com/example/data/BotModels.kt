@@ -32,19 +32,50 @@ data class BotPost(
     val fileSize: Long? = null,
     val performer: String? = null,
     val title: String? = null,
+    val appTitle: String? = null,
+    val appPerformer: String? = null,
     val durationSeconds: Long? = null,
     val thumbnailFileId: String? = null,
     val emoji: String? = null,
     val timestamp: String = ""
 ) {
+    /**
+     * Resolves the audio title for display in the Android app:
+     * 1. App-only title set from the bot Content Editor (`app_title`)
+     * 2. Telegram/file title (`title`)
+     * 3. Probed ID3/tag title (`cachedTitle`)
+     * 4. File name without extension (`fileName`)
+     * 5. Fallback label
+     */
+    fun resolveAudioTitle(cachedTitle: String? = null, fallbackLabel: String = "ملف صوتي"): String =
+        appTitle?.trim()?.takeIf { it.isNotEmpty() }
+            ?: title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: cachedTitle?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fileName?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackLabel
+
+    /**
+     * Resolves the audio performer for display in the Android app:
+     * 1. App-only performer set from the bot Content Editor (`app_performer`)
+     * 2. Telegram/file performer (`performer`)
+     * 3. Probed ID3/tag performer (`cachedPerformer`)
+     */
+    fun resolveAudioPerformer(cachedPerformer: String? = null): String? =
+        appPerformer?.trim()?.takeIf { it.isNotEmpty() }
+            ?: performer?.trim()?.takeIf { it.isNotEmpty() }
+            ?: cachedPerformer?.trim()?.takeIf { it.isNotEmpty() }
+
     val displayTitle: String
         get() = when (type) {
-            PostType.AUDIO -> title?.takeIf { it.isNotBlank() }
-                ?: fileName?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
-                ?: "Audio Track"
+            PostType.AUDIO -> resolveAudioTitle(fallbackLabel = "Audio Track")
             PostType.DOCUMENT -> fileName?.takeIf { it.isNotBlank() } ?: "Document"
-            PostType.VOICE -> caption?.takeIf { it.isNotBlank() } ?: "Voice Message"
-            PostType.VIDEO -> caption?.takeIf { it.isNotBlank() } ?: fileName ?: "Video"
+            PostType.VOICE -> appTitle?.takeIf { it.isNotBlank() }
+                ?: caption?.takeIf { it.isNotBlank() }
+                ?: "Voice Message"
+            PostType.VIDEO -> appTitle?.takeIf { it.isNotBlank() }
+                ?: caption?.takeIf { it.isNotBlank() }
+                ?: fileName
+                ?: "Video"
             PostType.PHOTO -> caption?.takeIf { it.isNotBlank() } ?: "Photo"
             PostType.ANIMATION -> caption?.takeIf { it.isNotBlank() } ?: "Animation"
             PostType.STICKER -> emoji?.takeIf { it.isNotBlank() } ?: "Sticker"
@@ -64,6 +95,8 @@ data class BotPost(
         fileSize?.let { map["file_size"] = it }
         performer?.let { map["performer"] = it }
         title?.let { map["title"] = it }
+        appTitle?.let { map["app_title"] = it }
+        appPerformer?.let { map["app_performer"] = it }
         durationSeconds?.let { map["duration"] = it }
         thumbnailFileId?.let { map["thumbnail_file_id"] = it }
         emoji?.let { map["emoji"] = it }
@@ -169,6 +202,8 @@ object BotTreeHelper {
             fileSize = (raw["file_size"] as? Number)?.toLong(),
             performer = raw["performer"] as? String,
             title = raw["title"] as? String,
+            appTitle = raw["app_title"] as? String,
+            appPerformer = raw["app_performer"] as? String,
             durationSeconds = (raw["duration"] as? Number)?.toLong(),
             thumbnailFileId = raw["thumbnail_file_id"] as? String,
             emoji = raw["emoji"] as? String,
