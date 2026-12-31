@@ -36,13 +36,21 @@ sealed class MediaResolutionResult {
 
     data object MissingToken : MediaResolutionResult()
     data object RateLimited : MediaResolutionResult()
+    data object FileTooBig : MediaResolutionResult()
     data object Gone410 : MediaResolutionResult()
     data class Error(val message: String) : MediaResolutionResult()
 }
 
 sealed class DownloadResult {
-    data class Success(val displayName: String, val savedUri: Uri?) : DownloadResult()
+    data class Success(
+        val displayName: String,
+        val savedUri: Uri?,
+        val savedFile: File? = null,
+        val bytesWritten: Long = 0L,
+        val resolvedMimeType: String? = null
+    ) : DownloadResult()
     data object MissingToken : DownloadResult()
+    data object FileTooBig : DownloadResult()
     data object Gone410 : DownloadResult()
     data class Error(val message: String) : DownloadResult()
 }
@@ -148,8 +156,12 @@ class TelegramMediaService(
         }
 
         // Attempt 1: Use valid 50-min cached file_path or fetch fresh via getFile
-        val firstPath = cached ?: getOrFetchFilePath(token, fileId, forceRefresh = false)
-            ?: return@withContext MediaResolutionResult.Gone410
+        val firstPath = cached ?: when (val fetched = getOrFetchFilePath(token, fileId, forceRefresh = false)) {
+            is GetFileResult.Found -> fetched.entry
+            GetFileResult.FileTooBig -> return@withContext MediaResolutionResult.FileTooBig
+            GetFileResult.NotFound -> return@withContext MediaResolutionResult.Gone410
+            is GetFileResult.ApiError -> return@withContext MediaResolutionResult.Error(fetched.message)
+        }
 
         val firstUrl = buildCdnUrl(token, firstPath.filePath)
         if (!verifyWithHead) {
@@ -171,8 +183,12 @@ class TelegramMediaService(
             HeadProbe.NotFound404 -> {
                 // Invalidate expired path and re-fetch once; if still missing -> 410 Gone
                 filePathCache.remove(fileId)
-                val retryPath = getOrFetchFilePath(token, fileId, forceRefresh = true)
-                    ?: return@withContext MediaResolutionResult.Gone410
+                val retryPath = when (val refetched = getOrFetchFilePath(token, fileId, forceRefresh = true)) {
+                    is GetFileResult.Found -> refetched.entry
+                    GetFileResult.FileTooBig -> return@withContext MediaResolutionResult.FileTooBig
+                    GetFileResult.NotFound -> return@withContext MediaResolutionResult.Gone410
+                    is GetFileResult.ApiError -> return@withContext MediaResolutionResult.Error(refetched.message)
+                }
                 val retryUrl = buildCdnUrl(token, retryPath.filePath)
                 when (val retryHead = probeHead(retryUrl)) {
                     is HeadProbe.Available -> MediaResolutionResult.Ready(
@@ -202,10 +218,11 @@ class TelegramMediaService(
     ): DownloadResult = withContext(Dispatchers.IO) {
         if (!hasValidBotToken()) return@withContext DownloadResult.MissingToken
 
-        val resolved = resolveStreamUrl(fileId = fileId, verifyWithHead = true)
-        val ready = when (resolved) {
+        var resolved = resolveStreamUrl(fileId = fileId, verifyWithHead = false)
+        var ready = when (resolved) {
             is MediaResolutionResult.Ready -> resolved
             MediaResolutionResult.MissingToken -> return@withContext DownloadResult.MissingToken
+            MediaResolutionResult.FileTooBig -> return@withContext DownloadResult.FileTooBig
             MediaResolutionResult.Gone410 -> return@withContext DownloadResult.Gone410
             MediaResolutionResult.RateLimited -> return@withContext DownloadResult.Error("Rate limit exceeded (60 req/min)")
             is MediaResolutionResult.Error -> return@withContext DownloadResult.Error(resolved.message)
@@ -216,21 +233,39 @@ class TelegramMediaService(
         val safeMime = mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(safeFileName)
 
         try {
-            val request = Request.Builder()
-                .url(ready.streamUrl)
-                .header("Cache-Control", "public, max-age=3600")
-                .get()
-                .build()
+            fun openDownloadCall(url: String) = streamingOkHttpClient.newCall(
+                Request.Builder()
+                    .url(url)
+                    .header("Cache-Control", "public, max-age=3600")
+                    .get()
+                    .build()
+            ).execute()
 
-            streamingOkHttpClient.newCall(request).execute().use { response ->
-                if (response.code == 404) {
+            var response = openDownloadCall(ready.streamUrl)
+            if (response.code == 404) {
+                response.close()
+                filePathCache.remove(fileId)
+                resolved = resolveStreamUrl(fileId = fileId, verifyWithHead = false)
+                ready = when (resolved) {
+                    is MediaResolutionResult.Ready -> resolved
+                    MediaResolutionResult.MissingToken -> return@withContext DownloadResult.MissingToken
+                    MediaResolutionResult.FileTooBig -> return@withContext DownloadResult.FileTooBig
+                    MediaResolutionResult.Gone410 -> return@withContext DownloadResult.Gone410
+                    MediaResolutionResult.RateLimited -> return@withContext DownloadResult.Error("Rate limit exceeded (60 req/min)")
+                    is MediaResolutionResult.Error -> return@withContext DownloadResult.Error(resolved.message)
+                }
+                response = openDownloadCall(ready.streamUrl)
+            }
+
+            response.use { activeResponse ->
+                if (activeResponse.code == 404) {
                     filePathCache.remove(fileId)
                     return@withContext DownloadResult.Gone410
                 }
-                if (!response.isSuccessful) {
-                    return@withContext DownloadResult.Error("Download failed (HTTP ${response.code})")
+                if (!activeResponse.isSuccessful) {
+                    return@withContext DownloadResult.Error("Download failed (HTTP ${activeResponse.code})")
                 }
-                val body = response.body ?: return@withContext DownloadResult.Error("Empty media response")
+                val body = activeResponse.body ?: return@withContext DownloadResult.Error("Empty media response")
                 val totalBytes = body.contentLength().takeIf { it > 0 } ?: (ready.contentLength ?: -1L)
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -287,12 +322,117 @@ class TelegramMediaService(
                             out.flush()
                         }
                     }
-                    DownloadResult.Success(displayName = safeFileName, savedUri = Uri.fromFile(destFile))
+                    DownloadResult.Success(displayName = safeFileName, savedUri = Uri.fromFile(destFile), savedFile = destFile)
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            DownloadResult.Error(e.localizedMessage ?: "Download failed")
+        }
+    }
+
+    /**
+     * Streams a Telegram media file directly into the app's private internal storage [targetFile]
+     * using an atomic `.tmp` swap so downloaded audio, videos, and documents stay inside the app
+     * and remain playable completely offline.
+     */
+    suspend fun downloadMediaToAppFile(
+        fileId: String,
+        targetFile: File,
+        preferredFileName: String?,
+        mimeType: String?,
+        onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ): DownloadResult = withContext(Dispatchers.IO) {
+        if (!hasValidBotToken()) return@withContext DownloadResult.MissingToken
+
+        var resolved = resolveStreamUrl(fileId = fileId, verifyWithHead = false)
+        var ready = when (resolved) {
+            is MediaResolutionResult.Ready -> resolved
+            MediaResolutionResult.MissingToken -> return@withContext DownloadResult.MissingToken
+            MediaResolutionResult.FileTooBig -> return@withContext DownloadResult.FileTooBig
+            MediaResolutionResult.Gone410 -> return@withContext DownloadResult.Gone410
+            MediaResolutionResult.RateLimited -> return@withContext DownloadResult.Error("Rate limit exceeded (60 req/min)")
+            is MediaResolutionResult.Error -> return@withContext DownloadResult.Error(resolved.message)
+        }
+
+        val fallbackName = ready.filePath.substringAfterLast('/').ifBlank { "telegram_media" }
+        val safeFileName = sanitizeFileName(preferredFileName?.takeIf { it.isNotBlank() } ?: fallbackName)
+        val safeMime = mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(safeFileName)
+        val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+
+        try {
+            targetFile.parentFile?.mkdirs()
+
+            fun openDownloadCall(url: String) = streamingOkHttpClient.newCall(
+                Request.Builder()
+                    .url(url)
+                    .header("Cache-Control", "public, max-age=3600")
+                    .get()
+                    .build()
+            ).execute()
+
+            var response = openDownloadCall(ready.streamUrl)
+            if (response.code == 404) {
+                response.close()
+                filePathCache.remove(fileId)
+                resolved = resolveStreamUrl(fileId = fileId, verifyWithHead = false)
+                ready = when (resolved) {
+                    is MediaResolutionResult.Ready -> resolved
+                    MediaResolutionResult.MissingToken -> return@withContext DownloadResult.MissingToken
+                    MediaResolutionResult.FileTooBig -> return@withContext DownloadResult.FileTooBig
+                    MediaResolutionResult.Gone410 -> return@withContext DownloadResult.Gone410
+                    MediaResolutionResult.RateLimited -> return@withContext DownloadResult.Error("Rate limit exceeded (60 req/min)")
+                    is MediaResolutionResult.Error -> return@withContext DownloadResult.Error(resolved.message)
+                }
+                response = openDownloadCall(ready.streamUrl)
+            }
+
+            response.use { activeResponse ->
+                if (activeResponse.code == 404) {
+                    filePathCache.remove(fileId)
+                    return@withContext DownloadResult.Gone410
+                }
+                if (!activeResponse.isSuccessful) {
+                    return@withContext DownloadResult.Error("Download failed (HTTP ${activeResponse.code})")
+                }
+                val body = activeResponse.body ?: return@withContext DownloadResult.Error("Empty media response")
+                val totalBytes = body.contentLength().takeIf { it > 0L } ?: (ready.contentLength ?: -1L)
+
+                var readTotal = 0L
+                FileOutputStream(tempFile).use { out ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count == -1) break
+                            out.write(buffer, 0, count)
+                            readTotal += count
+                            onProgress(readTotal, totalBytes)
+                        }
+                        out.flush()
+                    }
+                }
+
+                if (targetFile.exists()) targetFile.delete()
+                if (!tempFile.renameTo(targetFile)) {
+                    tempFile.copyTo(targetFile, overwrite = true)
+                    tempFile.delete()
+                }
+
+                DownloadResult.Success(
+                    displayName = safeFileName,
+                    savedUri = Uri.fromFile(targetFile),
+                    savedFile = targetFile,
+                    bytesWritten = readTotal,
+                    resolvedMimeType = safeMime
+                )
+            }
+        } catch (e: CancellationException) {
+            runCatching { if (tempFile.exists()) tempFile.delete() }
+            throw e
+        } catch (e: Exception) {
+            runCatching { if (tempFile.exists()) tempFile.delete() }
             DownloadResult.Error(e.localizedMessage ?: "Download failed")
         }
     }
@@ -334,16 +474,23 @@ class TelegramMediaService(
         }
     }
 
+    private sealed class GetFileResult {
+        data class Found(val entry: CachedFilePath) : GetFileResult()
+        data object FileTooBig : GetFileResult()
+        data object NotFound : GetFileResult()
+        data class ApiError(val message: String) : GetFileResult()
+    }
+
     private fun getOrFetchFilePath(
         token: String,
         fileId: String,
         forceRefresh: Boolean
-    ): CachedFilePath? {
+    ): GetFileResult {
         val now = System.currentTimeMillis()
         if (!forceRefresh) {
             val cached = filePathCache[fileId]
             if (cached != null && cached.expiresAtMillis > now) {
-                return cached
+                return GetFileResult.Found(cached)
             }
         }
 
@@ -353,13 +500,32 @@ class TelegramMediaService(
 
         return try {
             streamingOkHttpClient.newCall(request).execute().use { response ->
-                val bodyStr = response.body?.string() ?: return null
-                if (!response.isSuccessful) return null
-                val json = JSONObject(bodyStr)
-                if (!json.optBoolean("ok", false)) return null
-                val resultObj = json.optJSONObject("result") ?: return null
+                val bodyStr = response.body?.string().orEmpty()
+                val json = try {
+                    if (bodyStr.isNotBlank()) JSONObject(bodyStr) else null
+                } catch (_: Exception) {
+                    null
+                }
+                val description = json?.optString("description", "")?.trim().orEmpty()
+
+                if (description.contains("file is too big", ignoreCase = true)) {
+                    return GetFileResult.FileTooBig
+                }
+
+                if (!response.isSuccessful || json == null || !json.optBoolean("ok", false)) {
+                    return when {
+                        response.code == 404 ||
+                            description.contains("wrong file_id", ignoreCase = true) ||
+                            description.contains("temporarily unavailable", ignoreCase = true) ||
+                            description.contains("invalid file_id", ignoreCase = true) -> GetFileResult.NotFound
+                        description.isNotBlank() -> GetFileResult.ApiError(description)
+                        else -> GetFileResult.ApiError("Telegram API error (HTTP ${response.code})")
+                    }
+                }
+
+                val resultObj = json.optJSONObject("result") ?: return GetFileResult.NotFound
                 val filePath = resultObj.optString("file_path", "").trim()
-                if (filePath.isEmpty()) return null
+                if (filePath.isEmpty()) return GetFileResult.NotFound
                 val fileSize = if (resultObj.has("file_size")) resultObj.optLong("file_size") else null
                 val entry = CachedFilePath(
                     filePath = filePath,
@@ -367,10 +533,10 @@ class TelegramMediaService(
                     expiresAtMillis = now + CACHE_TTL_MILLIS
                 )
                 filePathCache[fileId] = entry
-                entry
+                GetFileResult.Found(entry)
             }
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            GetFileResult.ApiError(e.localizedMessage ?: "Network error while contacting Telegram")
         }
     }
 

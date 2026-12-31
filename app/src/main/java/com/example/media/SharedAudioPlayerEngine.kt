@@ -13,6 +13,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
@@ -22,6 +23,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -250,6 +252,39 @@ object SharedAudioPlayerEngine {
 
         if (!activePreloads.add(fileId)) return
 
+        // Fast path for files saved inside the app (file:// URI): zero network, instant local probe
+        if (streamUrl.startsWith("file://", ignoreCase = true)) {
+            _preloadedFileIds.update { it + fileId }
+            if (needsDuration || needsMetadata) {
+                engineScope.launch(Dispatchers.IO) {
+                    try {
+                        val localPath = Uri.parse(streamUrl).path
+                        if (!localPath.isNullOrBlank()) {
+                            probeLocalFileMetadata(localPath)?.let { probed ->
+                                if (needsDuration && probed.durationMs > 0L) {
+                                    _trackDurations.update { it + (fileId to probed.durationMs) }
+                                }
+                                if (needsMetadata && (probed.title != null || probed.performer != null)) {
+                                    _trackMetadata.update { map ->
+                                        val prev = map[fileId]
+                                        map + (fileId to AudioTrackMetadata(
+                                            title = probed.title ?: prev?.title,
+                                            performer = probed.performer ?: prev?.performer
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        activePreloads.remove(fileId)
+                    }
+                }
+            } else {
+                activePreloads.remove(fileId)
+            }
+            return
+        }
+
         engineScope.launch(Dispatchers.IO) {
             try {
                 preloadSemaphore.withPermit {
@@ -324,9 +359,26 @@ object SharedAudioPlayerEngine {
         }
     }
 
+    fun pauseIfPlaying() {
+        exoPlayer?.let { player ->
+            if (player.isPlaying) {
+                player.pause()
+            }
+        }
+    }
+
+    fun stopIfActive(fileId: String) {
+        if (_playbackState.value.activeFileId == fileId) {
+            exoPlayer?.stop()
+            currentStreamUrl = null
+            _playbackState.value = AudioPlaybackSnapshot()
+        }
+    }
+
     /**
      * Toggles play/pause for [fileId]. Switching tracks reuses the single warm ExoPlayer and
-     * immediately reads preloaded bytes from SimpleCache for near-zero startup latency.
+     * immediately reads preloaded bytes from SimpleCache (or direct local file for in-app downloads)
+     * for near-zero startup latency.
      */
     fun togglePlayPause(
         context: Context,
@@ -366,7 +418,8 @@ object SharedAudioPlayerEngine {
 
         // Switch immediately to the new track on the single warm ExoPlayer
         currentStreamUrl = streamUrl
-        val isPreloaded = fileId in _preloadedFileIds.value
+        val isLocalFile = streamUrl.startsWith("file://", ignoreCase = true)
+        val isPreloaded = isLocalFile || (fileId in _preloadedFileIds.value)
         val knownDuration = _trackDurations.value[fileId] ?: 0L
 
         _playbackState.value = AudioPlaybackSnapshot(
@@ -375,19 +428,25 @@ object SharedAudioPlayerEngine {
             isBuffering = !isPreloaded,
             positionMs = 0L,
             durationMs = knownDuration,
-            bufferedFraction = if (isPreloaded) 0.15f else 0f,
+            bufferedFraction = if (isLocalFile) 1f else if (isPreloaded) 0.15f else 0f,
             playbackSpeed = speed,
             errorFileId = null,
             errorMessage = null,
             expiredFileId = null
         )
 
-        val mediaItem = MediaItem.Builder()
-            .setUri(streamUrl)
-            .setCustomCacheKey(fileId)
-            .build()
-
-        player.setMediaItem(mediaItem)
+        if (isLocalFile) {
+            val localFactory = DefaultDataSource.Factory(context.applicationContext)
+            val localSource = ProgressiveMediaSource.Factory(localFactory)
+                .createMediaSource(MediaItem.fromUri(streamUrl))
+            player.setMediaSource(localSource)
+        } else {
+            val mediaItem = MediaItem.Builder()
+                .setUri(streamUrl)
+                .setCustomCacheKey(fileId)
+                .build()
+            player.setMediaItem(mediaItem)
+        }
         player.setPlaybackSpeed(speed)
         player.prepare()
         player.play()
@@ -677,6 +736,30 @@ object SharedAudioPlayerEngine {
             if (title != null && performer != null) break
         }
         return if (title != null || performer != null) AudioTrackMetadata(title, performer) else null
+    }
+
+    private fun probeLocalFileMetadata(localPath: String): ProbedAudioInfo? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(localPath)
+            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.coerceAtLeast(0L) ?: 0L
+            val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            val artist = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST))
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            if (durMs > 0L || title != null || artist != null) {
+                ProbedAudioInfo(durMs, title, artist)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     private fun decodeId3Text(bytes: ByteArray, offset: Int, size: Int): String? {

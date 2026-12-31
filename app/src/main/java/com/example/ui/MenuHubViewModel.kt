@@ -8,9 +8,14 @@ import com.example.data.AppPreferences
 import com.example.data.BotData
 import com.example.data.BotPost
 import com.example.data.BotRepository
+import com.example.data.BotTreeHelper
+import com.example.data.DownloadedMediaItem
+import com.example.data.InAppDownloadRepository
+import com.example.data.PostType
 import com.example.data.PreferencesRepository
 import com.example.media.DownloadResult
 import com.example.media.MediaResolutionResult
+import com.example.media.SharedAudioPlayerEngine
 import com.example.media.TelegramMediaService
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -38,10 +43,16 @@ data class DownloadProgressState(
     val error: String? = null
 )
 
+data class SnackbarNotice(
+    val message: String,
+    val id: Long = System.nanoTime()
+)
+
 class MenuHubViewModel(
     private val repository: BotRepository,
     val mediaService: TelegramMediaService,
-    private val preferencesRepository: PreferencesRepository
+    private val preferencesRepository: PreferencesRepository,
+    private val downloadRepository: InAppDownloadRepository
 ) : ViewModel() {
 
     val preferences: StateFlow<AppPreferences> = preferencesRepository.preferencesFlow
@@ -50,6 +61,9 @@ class MenuHubViewModel(
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
             initialValue = AppPreferences()
         )
+
+    val savedDownloads: StateFlow<List<DownloadedMediaItem>> = downloadRepository.downloads
+    val savedDownloadsByFileId: StateFlow<Map<String, DownloadedMediaItem>> = downloadRepository.downloadsByFileId
 
     // Real-time read-only observer of `/bot/data` updated by the external bot server
     val botDataState: StateFlow<UiState<BotData?>> = repository.observeBotData()
@@ -72,6 +86,9 @@ class MenuHubViewModel(
     private val _currentPath = MutableStateFlow<List<Int>>(emptyList())
     val currentPath: StateFlow<List<Int>> = _currentPath.asStateFlow()
 
+    private val _navigationHistory = MutableStateFlow<List<List<Int>>>(listOf(emptyList()))
+    val navigationHistory: StateFlow<List<List<Int>>> = _navigationHistory.asStateFlow()
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -84,27 +101,118 @@ class MenuHubViewModel(
     private val _resolvedMedia = MutableStateFlow<Map<String, MediaResolutionResult>>(emptyMap())
     val resolvedMedia: StateFlow<Map<String, MediaResolutionResult>> = _resolvedMedia.asStateFlow()
 
-    private val _snackbarMessage = MutableStateFlow<String?>(null)
-    val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+    private val _snackbarMessage = MutableStateFlow<SnackbarNotice?>(null)
+    val snackbarMessage: StateFlow<SnackbarNotice?> = _snackbarMessage.asStateFlow()
 
-    fun navigateTo(path: List<Int>) {
-        _currentPath.value = path
-        _searchQuery.value = ""
-        _visiblePostCount.value = INITIAL_POST_PAGE_SIZE
+    private fun postSnackbar(message: String) {
+        _snackbarMessage.value = SnackbarNotice(message = message)
     }
 
-    fun navigateUp() {
-        val current = _currentPath.value
-        if (current.isNotEmpty()) {
-            _currentPath.value = current.dropLast(1)
-            _visiblePostCount.value = INITIAL_POST_PAGE_SIZE
+    init {
+        // Restore the user's saved menu stages & path across app restarts
+        viewModelScope.launch {
+            runCatching { preferencesRepository.readSavedNavigationState() }
+                .onSuccess { saved ->
+                    if (_currentPath.value.isEmpty() && saved.currentPath.isNotEmpty()) {
+                        _currentPath.value = saved.currentPath
+                        _navigationHistory.value = saved.historyStack
+                    }
+                }
         }
     }
 
-    fun navigateHome() {
-        _currentPath.value = emptyList()
+    fun navigateTo(path: List<Int>) {
+        if (path == _currentPath.value) {
+            _searchQuery.value = ""
+            return
+        }
+        val currentStack = _navigationHistory.value
+        val existingIndex = currentStack.lastIndexOf(path)
+        val updatedStack = if (existingIndex >= 0) {
+            currentStack.subList(0, existingIndex + 1)
+        } else {
+            (currentStack + listOf(path)).takeLast(40)
+        }
+        _currentPath.value = path
+        _navigationHistory.value = updatedStack
         _searchQuery.value = ""
         _visiblePostCount.value = INITIAL_POST_PAGE_SIZE
+        persistNavigationState(path, updatedStack)
+    }
+
+    fun navigateUp() {
+        val currentStack = _navigationHistory.value
+        val nextPath: List<Int>
+        val updatedStack: List<List<Int>>
+
+        if (currentStack.size > 1) {
+            updatedStack = currentStack.dropLast(1)
+            nextPath = updatedStack.last()
+        } else if (_currentPath.value.isNotEmpty()) {
+            nextPath = _currentPath.value.dropLast(1)
+            updatedStack = buildAncestorStack(nextPath)
+        } else {
+            return
+        }
+
+        _currentPath.value = nextPath
+        _navigationHistory.value = updatedStack
+        _visiblePostCount.value = INITIAL_POST_PAGE_SIZE
+        persistNavigationState(nextPath, updatedStack)
+    }
+
+    fun navigateHome() {
+        val rootStack = listOf(emptyList<Int>())
+        _currentPath.value = emptyList()
+        _navigationHistory.value = rootStack
+        _searchQuery.value = ""
+        _visiblePostCount.value = INITIAL_POST_PAGE_SIZE
+        persistNavigationState(emptyList(), rootStack)
+    }
+
+    /**
+     * Validates the restored/current menu path against live Firestore menu data.
+     * If a deep button was removed or hidden, steps back to the nearest valid visible parent stage.
+     */
+    fun reconcilePathWithBotData(data: BotData) {
+        val cur = _currentPath.value
+        if (cur.isEmpty()) return
+        val activeBtn = BotTreeHelper.getButtonAtPath(data, cur)
+        if (activeBtn != null && !activeBtn.hidden) return
+
+        var fallback = cur.dropLast(1)
+        while (fallback.isNotEmpty()) {
+            val candidate = BotTreeHelper.getButtonAtPath(data, fallback)
+            if (candidate != null && !candidate.hidden) break
+            fallback = fallback.dropLast(1)
+        }
+        val filteredStack = _navigationHistory.value
+            .filter { p ->
+                p.isEmpty() || BotTreeHelper.getButtonAtPath(data, p)?.hidden == false
+            }
+            .ifEmpty { buildAncestorStack(fallback) }
+        val finalStack = if (filteredStack.lastOrNull() == fallback) {
+            filteredStack
+        } else {
+            filteredStack + listOf(fallback)
+        }
+        _currentPath.value = fallback
+        _navigationHistory.value = finalStack
+        persistNavigationState(fallback, finalStack)
+    }
+
+    private fun persistNavigationState(path: List<Int>, stack: List<List<Int>>) {
+        viewModelScope.launch {
+            runCatching { preferencesRepository.saveNavigationState(path, stack) }
+        }
+    }
+
+    private fun buildAncestorStack(path: List<Int>): List<List<Int>> {
+        val result = mutableListOf<List<Int>>(emptyList())
+        for (i in 1..path.size) {
+            result.add(path.subList(0, i))
+        }
+        return result
     }
 
     fun updateSearchQuery(query: String) {
@@ -166,53 +274,127 @@ class MenuHubViewModel(
         val fid = post.fileId ?: return
         if (_downloadStates.value[fid]?.inProgress == true) return
 
+        val existingLocal = savedDownloadsByFileId.value[fid]
+        if (existingLocal != null && existingLocal.file.exists() && existingLocal.file.length() > 0L) {
+            postSnackbar(strings.alreadyDownloadedToast)
+            return
+        }
+
+        val fallbackExt = when (post.type) {
+            PostType.AUDIO -> "mp3"
+            PostType.VOICE -> "ogg"
+            PostType.VIDEO -> "mp4"
+            PostType.PHOTO -> "jpg"
+            PostType.ANIMATION -> "mp4"
+            else -> "bin"
+        }
+        val targetFile = downloadRepository.getTargetFile(
+            fileId = fid,
+            preferredFileName = post.fileName ?: post.title,
+            fallbackExt = fallbackExt
+        )
+
         viewModelScope.launch {
             _downloadStates.update {
-                it + (fid to DownloadProgressState(inProgress = true))
+                it + (fid to DownloadProgressState(
+                    inProgress = true,
+                    bytesRead = 0L,
+                    totalBytes = post.fileSize ?: -1L
+                ))
             }
-            val result = mediaService.downloadMediaToDevice(
-                context = context.applicationContext,
+            var lastEmitMs = 0L
+            val result = mediaService.downloadMediaToAppFile(
                 fileId = fid,
+                targetFile = targetFile,
                 preferredFileName = post.fileName ?: post.title,
                 mimeType = post.mimeType,
                 onProgress = { read, total ->
-                    _downloadStates.update { map ->
-                        map + (fid to DownloadProgressState(
-                            inProgress = true,
-                            bytesRead = read,
-                            totalBytes = total
-                        ))
+                    val now = System.currentTimeMillis()
+                    val isComplete = total > 0L && read >= total
+                    if (isComplete || now - lastEmitMs >= 50L) {
+                        lastEmitMs = now
+                        _downloadStates.update { map ->
+                            map + (fid to DownloadProgressState(
+                                inProgress = true,
+                                bytesRead = read,
+                                totalBytes = if (total > 0L) total else (post.fileSize ?: -1L)
+                            ))
+                        }
                     }
                 }
             )
             when (result) {
                 is DownloadResult.Success -> {
+                    val savedFile = result.savedFile ?: targetFile
+                    val cachedMeta = SharedAudioPlayerEngine.trackMetadata.value[fid]
+                    val cachedDurationSec = SharedAudioPlayerEngine.trackDurations.value[fid]
+                        ?.takeIf { it > 0L }
+                        ?.div(1000L)
+                    val resolvedTitle = post.title?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: cachedMeta?.title
+                        ?: post.fileName?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: post.caption?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: result.displayName
+                    val resolvedPerformer = post.performer?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: cachedMeta?.performer
+
+                    downloadRepository.saveRecord(
+                        DownloadedMediaItem(
+                            fileId = fid,
+                            localFileName = result.displayName,
+                            localPath = savedFile.absolutePath,
+                            displayTitle = resolvedTitle,
+                            performer = resolvedPerformer,
+                            caption = post.caption,
+                            postType = post.type,
+                            mimeType = result.resolvedMimeType ?: post.mimeType,
+                            fileSize = result.bytesWritten.takeIf { it > 0L } ?: savedFile.length(),
+                            durationSeconds = post.durationSeconds ?: cachedDurationSec,
+                            downloadedAtMillis = System.currentTimeMillis()
+                        )
+                    )
                     _downloadStates.update {
                         it + (fid to DownloadProgressState(
                             inProgress = false,
-                            completedName = result.displayName
+                            completedName = resolvedTitle
                         ))
                     }
-                    _snackbarMessage.value = "${strings.downloadedToast}: ${result.displayName}"
+                    postSnackbar(strings.downloadedToast)
                 }
                 DownloadResult.MissingToken -> {
                     _downloadStates.update {
                         it + (fid to DownloadProgressState(error = strings.botTokenMissingBanner))
                     }
-                    _snackbarMessage.value = strings.botTokenMissingBanner
+                    postSnackbar(strings.botTokenMissingBanner)
+                }
+                DownloadResult.FileTooBig -> {
+                    _downloadStates.update {
+                        it + (fid to DownloadProgressState(error = strings.fileTooBig20Mb))
+                    }
+                    postSnackbar(strings.fileTooBig20Mb)
                 }
                 DownloadResult.Gone410 -> {
                     _downloadStates.update {
                         it + (fid to DownloadProgressState(error = strings.mediaGone410))
                     }
-                    _snackbarMessage.value = strings.mediaGone410
+                    postSnackbar(strings.mediaGone410)
                 }
                 is DownloadResult.Error -> {
                     _downloadStates.update {
                         it + (fid to DownloadProgressState(error = result.message))
                     }
-                    _snackbarMessage.value = result.message
+                    postSnackbar(result.message)
                 }
+            }
+        }
+    }
+
+    fun deleteDownloadedMedia(fileId: String, strings: AppStrings) {
+        viewModelScope.launch {
+            SharedAudioPlayerEngine.stopIfActive(fileId)
+            if (downloadRepository.deleteDownload(fileId)) {
+                _downloadStates.update { it - fileId }
+                postSnackbar(strings.deletedToast)
             }
         }
     }

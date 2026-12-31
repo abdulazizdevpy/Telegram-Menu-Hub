@@ -32,10 +32,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -90,11 +93,14 @@ fun MenuHubScreen(
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val visiblePostCount by viewModel.visiblePostCount.collectAsStateWithLifecycle()
     val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
+    val savedDownloads by viewModel.savedDownloads.collectAsStateWithLifecycle()
+    val savedDownloadsByFileId by viewModel.savedDownloadsByFileId.collectAsStateWithLifecycle()
     val resolvedMedia by viewModel.resolvedMedia.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var isSearchExpanded by remember { mutableStateOf(false) }
+    var showDownloadsScreen by remember { mutableStateOf(false) }
 
     // Dedicated Coil ImageLoader backed by our non-logging OkHttpClient
     val imageLoader = remember(context) {
@@ -104,33 +110,34 @@ fun MenuHubScreen(
             .build()
     }
 
-    LaunchedEffect(snackbarMessage) {
-        snackbarMessage?.let { msg ->
-            snackbarHostState.showSnackbar(msg)
+    LaunchedEffect(snackbarMessage?.id) {
+        snackbarMessage?.let { notice ->
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(notice.message)
             viewModel.consumeSnackbar()
         }
     }
 
     val botData = (botDataState as? UiState.Success)?.data
     val hasContent = botData != null && (botData.mainPosts.isNotEmpty() || botData.buttons.any { !it.hidden })
+    val totalSavedBytes = remember(savedDownloads) { savedDownloads.sumOf { it.fileSize } }
 
-    // If the external bot removes or hides the currently viewed button, return safely to root
+    // Validate restored/active path against live Firestore data (gracefully steps up if a submenu was removed)
     LaunchedEffect(botData, currentPath) {
         if (botData != null && currentPath.isNotEmpty()) {
-            val activeButton = BotTreeHelper.getButtonAtPath(botData, currentPath)
-            if (activeButton == null || activeButton.hidden) {
-                viewModel.navigateHome()
-            }
+            viewModel.reconcilePathWithBotData(botData)
         }
     }
 
-    // Native Android Back gesture closes search first, then navigates up the menu tree
-    BackHandler(enabled = isSearchExpanded || currentPath.isNotEmpty()) {
-        if (isSearchExpanded) {
-            isSearchExpanded = false
-            viewModel.updateSearchQuery("")
-        } else {
-            viewModel.navigateUp()
+    // Native Android Back gesture closes downloads/search first, then steps back through saved menu stages
+    BackHandler(enabled = showDownloadsScreen || isSearchExpanded || currentPath.isNotEmpty()) {
+        when {
+            showDownloadsScreen -> showDownloadsScreen = false
+            isSearchExpanded -> {
+                isSearchExpanded = false
+                viewModel.updateSearchQuery("")
+            }
+            else -> viewModel.navigateUp()
         }
     }
 
@@ -139,21 +146,40 @@ fun MenuHubScreen(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            if (hasContent && botData != null) {
+            if (showDownloadsScreen) {
+                InAppDownloadsTopBar(
+                    downloadsCount = savedDownloads.size,
+                    totalBytes = totalSavedBytes,
+                    strings = strings,
+                    onBack = { showDownloadsScreen = false }
+                )
+            } else if (hasContent && botData != null) {
                 CompactNavigationHeader(
                     data = botData,
                     currentPath = currentPath,
                     isSearchExpanded = isSearchExpanded,
                     searchQuery = searchQuery,
+                    downloadsCount = savedDownloads.size,
                     strings = strings,
                     onBack = { viewModel.navigateUp() },
                     onSelectPath = { viewModel.navigateTo(it) },
+                    onOpenDownloads = {
+                        isSearchExpanded = false
+                        showDownloadsScreen = true
+                    },
                     onOpenSearch = { isSearchExpanded = true },
                     onCloseSearch = {
                         isSearchExpanded = false
                         viewModel.updateSearchQuery("")
                     },
                     onSearchQueryChange = { viewModel.updateSearchQuery(it) }
+                )
+            } else if (savedDownloads.isNotEmpty()) {
+                // Offline fallback bar so users can still open their saved in-app downloads without network
+                OfflineDownloadsShortcutBar(
+                    downloadsCount = savedDownloads.size,
+                    strings = strings,
+                    onOpenDownloads = { showDownloadsScreen = true }
                 )
             }
         }
@@ -198,7 +224,19 @@ fun MenuHubScreen(
                     }
                 }
 
-                when (val state = botDataState) {
+                if (showDownloadsScreen) {
+                    InAppDownloadsContent(
+                        downloads = savedDownloads,
+                        mediaService = viewModel.mediaService,
+                        imageLoader = imageLoader,
+                        strings = strings,
+                        onBack = { showDownloadsScreen = false },
+                        onDeleteItem = { item ->
+                            viewModel.deleteDownloadedMedia(item.fileId, strings)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                } else when (val state = botDataState) {
                     UiState.Loading -> LoadingSkeletonList()
                     is UiState.Error -> {
                         ErrorStateCard(
@@ -284,6 +322,7 @@ fun MenuHubScreen(
                                                     post = post,
                                                     resolution = post.fileId?.let { resolvedMedia[it] },
                                                     downloadState = post.fileId?.let { downloadStates[it] },
+                                                    savedDownload = post.fileId?.let { savedDownloadsByFileId[it] },
                                                     mediaService = viewModel.mediaService,
                                                     imageLoader = imageLoader,
                                                     strings = strings,
@@ -381,14 +420,52 @@ fun MenuHubScreen(
 }
 
 @Composable
+private fun OfflineDownloadsShortcutBar(
+    downloadsCount: Int,
+    strings: AppStrings,
+    onOpenDownloads: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp
+    ) {
+        Column(modifier = Modifier.statusBarsPadding()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(
+                    onClick = onOpenDownloads,
+                    modifier = Modifier.testTag("offline_open_downloads_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DownloadForOffline,
+                        contentDescription = strings.downloadsTitle,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("${strings.downloadsTitle} ($downloadsCount)")
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        }
+    }
+}
+
+@Composable
 private fun CompactNavigationHeader(
     data: BotData,
     currentPath: List<Int>,
     isSearchExpanded: Boolean,
     searchQuery: String,
+    downloadsCount: Int,
     strings: AppStrings,
     onBack: () -> Unit,
     onSelectPath: (List<Int>) -> Unit,
+    onOpenDownloads: () -> Unit,
     onOpenSearch: () -> Unit,
     onCloseSearch: () -> Unit,
     onSearchQueryChange: (String) -> Unit
@@ -520,6 +597,33 @@ private fun CompactNavigationHeader(
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
+                            }
+                        }
+
+                        IconButton(
+                            onClick = onOpenDownloads,
+                            modifier = Modifier.testTag("open_downloads_button")
+                        ) {
+                            if (downloadsCount > 0) {
+                                BadgedBox(
+                                    badge = {
+                                        Badge {
+                                            Text(
+                                                text = if (downloadsCount > 99) "99+" else downloadsCount.toString()
+                                            )
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.DownloadForOffline,
+                                        contentDescription = strings.downloadsTitle
+                                    )
+                                }
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.DownloadForOffline,
+                                    contentDescription = strings.downloadsTitle
+                                )
                             }
                         }
 

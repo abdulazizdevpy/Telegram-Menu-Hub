@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.net.Uri
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -24,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Button
@@ -31,7 +33,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -62,6 +63,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.BotPost
 import com.example.data.BotTreeHelper
+import com.example.data.DownloadedMediaItem
 import com.example.data.PostType
 import com.example.media.MediaResolutionResult
 import com.example.media.TelegramMediaService
@@ -81,9 +83,15 @@ fun PostCardItem(
     onRetryResolve: (String) -> Unit,
     onPlayTracked: (BotPost) -> Unit,
     onDownloadClick: (BotPost) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    savedDownload: DownloadedMediaItem? = null
 ) {
     val fileId = post.fileId
+    val localFileUri = savedDownload?.file?.takeIf { it.exists() && it.length() > 0L }?.let {
+        Uri.fromFile(it).toString()
+    }
+    val isSavedInApp = localFileUri != null
+
     when (post.type) {
         PostType.TEXT -> TextPostCard(post = post, modifier = modifier)
         PostType.PHOTO -> PhotoPostCard(
@@ -100,12 +108,15 @@ fun PostCardItem(
             resolution = resolution,
             downloadState = downloadState,
             mediaService = mediaService,
+            imageLoader = imageLoader,
             strings = strings,
-            onRequestResolve = { if (!fileId.isNullOrBlank()) onRequestResolve(fileId, true) },
+            onRequestResolve = { if (!fileId.isNullOrBlank()) onRequestResolve(fileId, false) },
             onRetryResolve = { if (!fileId.isNullOrBlank()) onRetryResolve(fileId) },
             onPlayTracked = { onPlayTracked(post) },
             onDownloadClick = { onDownloadClick(post) },
-            modifier = modifier
+            modifier = modifier,
+            localFileUri = localFileUri,
+            isSavedInApp = isSavedInApp
         )
         PostType.AUDIO -> CloudAudioPlayerCard(
             post = post,
@@ -118,7 +129,9 @@ fun PostCardItem(
             onRetryResolve = { if (!fileId.isNullOrBlank()) onRetryResolve(fileId) },
             onPlayTracked = { onPlayTracked(post) },
             onDownloadClick = { onDownloadClick(post) },
-            modifier = modifier
+            modifier = modifier,
+            localFileUri = localFileUri,
+            isSavedInApp = isSavedInApp
         )
         PostType.VOICE -> CloudAudioPlayerCard(
             post = post,
@@ -131,11 +144,14 @@ fun PostCardItem(
             onRetryResolve = { if (!fileId.isNullOrBlank()) onRetryResolve(fileId) },
             onPlayTracked = { onPlayTracked(post) },
             onDownloadClick = { onDownloadClick(post) },
-            modifier = modifier
+            modifier = modifier,
+            localFileUri = localFileUri,
+            isSavedInApp = isSavedInApp
         )
         PostType.DOCUMENT -> DocumentPostCard(
             post = post,
             downloadState = downloadState,
+            isSavedInApp = isSavedInApp,
             strings = strings,
             onDownloadClick = { onDownloadClick(post) },
             modifier = modifier
@@ -155,7 +171,7 @@ fun PostCardItem(
             resolution = resolution,
             mediaService = mediaService,
             strings = strings,
-            onRequestResolve = { if (!fileId.isNullOrBlank()) onRequestResolve(fileId, true) },
+            onRequestResolve = { if (!fileId.isNullOrBlank()) onRequestResolve(fileId, false) },
             onRetryResolve = { if (!fileId.isNullOrBlank()) onRetryResolve(fileId) },
             modifier = modifier
         )
@@ -347,6 +363,7 @@ private fun PhotoLightboxDialog(
 private fun DocumentPostCard(
     post: BotPost,
     downloadState: DownloadProgressState?,
+    isSavedInApp: Boolean,
     strings: AppStrings,
     onDownloadClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -419,37 +436,26 @@ private fun DocumentPostCard(
                     modifier = Modifier.testTag("download_doc_${post.fileId.orEmpty().take(8)}")
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.Download,
-                        contentDescription = strings.download,
+                        imageVector = if (isSavedInApp) Icons.Filled.DownloadDone else Icons.Filled.Download,
+                        contentDescription = if (isSavedInApp) strings.savedInAppBadge else strings.download,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = if (downloadState?.inProgress == true) strings.downloading else strings.download,
+                        text = when {
+                            downloadState?.inProgress == true -> strings.downloading
+                            isSavedInApp -> strings.savedInAppBadge
+                            else -> strings.download
+                        },
                         style = MaterialTheme.typography.labelMedium
                     )
                 }
             }
 
-            if (downloadState?.inProgress == true) {
-                Spacer(Modifier.height(10.dp))
-                if (downloadState.totalBytes > 0L) {
-                    val fraction = (downloadState.bytesRead.toFloat() / downloadState.totalBytes.toFloat())
-                        .coerceIn(0f, 1f)
-                    LinearProgressIndicator(
-                        progress = { fraction },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(4.dp))
-                    )
-                } else {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(4.dp))
-                    )
-                }
-            }
+            DownloadProgressBarSection(
+                downloadState = downloadState,
+                strings = strings
+            )
 
             if (!post.caption.isNullOrBlank()) {
                 Spacer(Modifier.height(10.dp))

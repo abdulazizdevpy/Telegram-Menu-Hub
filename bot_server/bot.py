@@ -61,6 +61,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram.error import BadRequest
 from telegram.request import HTTPXRequest
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -449,9 +450,16 @@ async def create_post_data_with_any_file(message):
             post_data["caption"] = message.caption or ""
             return post_data
         elif message.video:
+            vid = message.video
             post_data["type"] = "video"
-            post_data["file_id"] = message.video.file_id
+            post_data["file_id"] = vid.file_id
             post_data["caption"] = message.caption or ""
+            post_data["file_name"] = vid.file_name
+            post_data["file_size"] = vid.file_size
+            post_data["duration"] = vid.duration
+            post_data["mime_type"] = vid.mime_type
+            if vid.thumbnail:
+                post_data["thumbnail_file_id"] = vid.thumbnail.file_id
             return post_data
         elif message.document:
             file = message.document
@@ -497,6 +505,31 @@ async def create_post_data_with_any_file(message):
     return None
 
 
+async def _send_with_markdown_fallback(send_fn, **kwargs):
+    """Sends a Telegram message/media with Markdown, falling back to plain text if entity parsing fails."""
+    if "caption" in kwargs:
+        raw_caption = kwargs.get("caption")
+        if isinstance(raw_caption, str) and raw_caption.strip():
+            safe_caption = raw_caption[:1021] + "..." if len(raw_caption) > 1024 else raw_caption
+            kwargs["caption"] = safe_caption
+            kwargs["parse_mode"] = "Markdown"
+        else:
+            kwargs["caption"] = None
+            kwargs.pop("parse_mode", None)
+    elif kwargs.get("parse_mode") is None and "text" in kwargs:
+        kwargs["parse_mode"] = "Markdown"
+
+    try:
+        return await send_fn(**kwargs)
+    except BadRequest as e:
+        if kwargs.get("parse_mode") is not None:
+            logger.warning(f"Markdown parse_mode failed ({e}); retrying as plain text.")
+            retry_kwargs = dict(kwargs)
+            retry_kwargs.pop("parse_mode", None)
+            return await send_fn(**retry_kwargs)
+        raise
+
+
 async def send_post(update, context, post, show_management=False, user_id=None):
     if user_id is None:
         user_id = update.effective_user.id
@@ -505,57 +538,66 @@ async def send_post(update, context, post, show_management=False, user_id=None):
         message = None
 
         if post_type == "text":
-            content = post.get("content", "")
+            content = post.get("content") or ""
             if not content:
                 return None
-            message = await update.message.reply_text(content, parse_mode="Markdown")
+            message = await _send_with_markdown_fallback(
+                update.message.reply_text,
+                text=content,
+                parse_mode="Markdown",
+            )
         elif post_type == "photo":
-            caption = post.get("caption", "")
-            message = await update.message.reply_photo(
+            caption = post.get("caption") or ""
+            message = await _send_with_markdown_fallback(
+                update.message.reply_photo,
                 photo=post.get("file_id"),
-                caption=caption if caption else None,
-                parse_mode="Markdown" if caption else None,
+                caption=caption,
             )
         elif post_type == "video":
-            caption = post.get("caption", "")
-            message = await update.message.reply_video(
+            caption = post.get("caption") or ""
+            message = await _send_with_markdown_fallback(
+                update.message.reply_video,
                 video=post.get("file_id"),
-                caption=caption if caption else None,
-                parse_mode="Markdown" if caption else None,
+                caption=caption,
             )
         elif post_type == "document":
-            caption = post.get("caption", "")
-            file_name = post.get("file_name", "document")
-            message = await update.message.reply_document(
+            caption = post.get("caption") or ""
+            file_name = post.get("file_name") or "document"
+            message = await _send_with_markdown_fallback(
+                update.message.reply_document,
                 document=post.get("file_id"),
-                caption=caption if caption else None,
-                parse_mode="Markdown" if caption else None,
+                caption=caption,
                 filename=file_name,
             )
         elif post_type == "audio":
-            caption = post.get("caption", "")
-            message = await update.message.reply_audio(
-                audio=post.get("file_id"),
-                caption=caption if caption else None,
-                parse_mode="Markdown" if caption else None,
-                performer=post.get("performer"),
-                title=post.get("title"),
+            caption = post.get("caption") or ""
+            audio_kwargs = {
+                "audio": post.get("file_id"),
+                "caption": caption,
+            }
+            if post.get("performer"):
+                audio_kwargs["performer"] = post.get("performer")
+            if post.get("title"):
+                audio_kwargs["title"] = post.get("title")
+            message = await _send_with_markdown_fallback(
+                update.message.reply_audio,
+                **audio_kwargs,
             )
         elif post_type == "voice":
-            caption = post.get("caption", "")
-            message = await update.message.reply_voice(
+            caption = post.get("caption") or ""
+            message = await _send_with_markdown_fallback(
+                update.message.reply_voice,
                 voice=post.get("file_id"),
-                caption=caption if caption else None,
-                parse_mode="Markdown" if caption else None,
+                caption=caption,
             )
         elif post_type == "sticker":
             message = await update.message.reply_sticker(sticker=post.get("file_id"))
         elif post_type == "animation":
-            caption = post.get("caption", "")
-            message = await update.message.reply_animation(
+            caption = post.get("caption") or ""
+            message = await _send_with_markdown_fallback(
+                update.message.reply_animation,
                 animation=post.get("file_id"),
-                caption=caption if caption else None,
-                parse_mode="Markdown" if caption else None,
+                caption=caption,
             )
 
         if message:
@@ -615,8 +657,11 @@ async def send_posts_background(update, context, posts, user_id, task_id, contro
                 return
 
             try:
-                await send_post(update, context, post, show_management=show_management, user_id=user_id)
-                success_count += 1
+                sent_msg = await send_post(update, context, post, show_management=show_management, user_id=user_id)
+                if sent_msg is not None:
+                    success_count += 1
+                else:
+                    failed_count += 1
             except Exception as e:
                 logger.error(f"Failed to send post: {e}")
                 failed_count += 1
@@ -1466,14 +1511,17 @@ async def arrange_buttons_prompt(update, context, user_id=None):
     cancel_keyboard = [[KeyboardButton("🚫 Cancel Arrange")]]
     cancel_markup = ReplyKeyboardMarkup(cancel_keyboard, resize_keyboard=True)
 
-    await update.message.reply_text(
-        f"🔄 Arrange Buttons\n\n"
-        f"📍 {location}\n"
-        f"📊 Total {total_buttons}\n\n"
-        f"{buttons_text}\n\n"
-        f"{layout_text}\n\n"
-        f"Send row numbers separated by spaces or commas\n"
-        f"Ex 1 2 3 or 1,2,3",
+    await _send_with_markdown_fallback(
+        update.message.reply_text,
+        text=(
+            f"🔄 Arrange Buttons\n\n"
+            f"📍 {location}\n"
+            f"📊 Total {total_buttons}\n\n"
+            f"{buttons_text}\n\n"
+            f"{layout_text}\n\n"
+            f"Send row numbers separated by spaces or commas\n"
+            f"Ex 1 2 3 or 1,2,3"
+        ),
         parse_mode="Markdown",
         reply_markup=cancel_markup,
     )

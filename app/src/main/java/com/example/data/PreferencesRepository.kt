@@ -5,8 +5,10 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.appPrefsDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -18,11 +20,18 @@ data class AppPreferences(
     val arabicLocale: Boolean = true
 )
 
+data class SavedMenuNavigationState(
+    val currentPath: List<Int> = emptyList(),
+    val historyStack: List<List<Int>> = listOf(emptyList())
+)
+
 class PreferencesRepository(private val context: Context) {
 
     private object Keys {
         val DARK_THEME = booleanPreferencesKey("dark_theme")
         val ARABIC_LOCALE = booleanPreferencesKey("arabic_locale")
+        val LAST_MENU_PATH = stringPreferencesKey("last_menu_path")
+        val MENU_HISTORY_STACK = stringPreferencesKey("menu_history_stack")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.appPrefsDataStore.data.map { prefs ->
@@ -32,11 +41,55 @@ class PreferencesRepository(private val context: Context) {
         )
     }
 
+    suspend fun readSavedNavigationState(): SavedMenuNavigationState {
+        val prefs = context.appPrefsDataStore.data.first()
+        val currentPath = decodePath(prefs[Keys.LAST_MENU_PATH].orEmpty())
+        val rawStack = prefs[Keys.MENU_HISTORY_STACK]
+        val parsedStack = if (rawStack != null) {
+            rawStack.split("|").map { decodePath(it) }.ifEmpty { listOf(emptyList()) }
+        } else {
+            buildAncestorStack(currentPath)
+        }
+        val normalizedStack = if (parsedStack.lastOrNull() == currentPath) {
+            parsedStack
+        } else {
+            parsedStack + listOf(currentPath)
+        }
+        return SavedMenuNavigationState(
+            currentPath = currentPath,
+            historyStack = normalizedStack
+        )
+    }
+
+    suspend fun saveNavigationState(currentPath: List<Int>, historyStack: List<List<Int>>) {
+        val trimmedStack = historyStack.takeLast(40).ifEmpty { listOf(currentPath) }
+        context.appPrefsDataStore.edit { prefs ->
+            prefs[Keys.LAST_MENU_PATH] = encodePath(currentPath)
+            prefs[Keys.MENU_HISTORY_STACK] = trimmedStack.joinToString("|") { encodePath(it) }
+        }
+    }
+
     suspend fun setDarkTheme(enabled: Boolean) {
         context.appPrefsDataStore.edit { it[Keys.DARK_THEME] = enabled }
     }
 
     suspend fun setArabicLocale(enabled: Boolean) {
         context.appPrefsDataStore.edit { it[Keys.ARABIC_LOCALE] = enabled }
+    }
+
+    private fun encodePath(path: List<Int>): String = path.joinToString(",")
+
+    private fun decodePath(raw: String): List<Int> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return trimmed.split(",").mapNotNull { it.trim().toIntOrNull()?.takeIf { idx -> idx >= 0 } }
+    }
+
+    private fun buildAncestorStack(path: List<Int>): List<List<Int>> {
+        val result = mutableListOf<List<Int>>(emptyList())
+        for (i in 1..path.size) {
+            result.add(path.subList(0, i))
+        }
+        return result
     }
 }

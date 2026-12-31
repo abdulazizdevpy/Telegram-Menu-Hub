@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import android.content.Intent
+import android.net.Uri
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
@@ -23,8 +25,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
@@ -32,13 +43,17 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,6 +63,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -58,23 +74,35 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import coil.ImageLoader
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.data.BotPost
 import com.example.data.BotTreeHelper
 import com.example.media.MediaResolutionResult
@@ -95,21 +123,42 @@ private fun rememberStreamingExoPlayer(
     autoPlay: Boolean = false,
     muted: Boolean = false,
     loop: Boolean = false,
-    onPlayStarted: () -> Unit = {}
+    initialPositionMs: Long = 0L,
+    onPlayStarted: () -> Unit = {},
+    onDisposePosition: (Long) -> Unit = {},
+    onPlayerError: (message: String, isExpiredHttpUrl: Boolean) -> Unit = { _, _ -> }
 ): ExoPlayer? {
     val context = LocalContext.current
     if (streamUrl.isNullOrBlank()) return null
 
     val player = remember(streamUrl) {
-        val dataSourceFactory = OkHttpDataSource.Factory(mediaService.streamingOkHttpClient)
+        val httpFactory = OkHttpDataSource.Factory(mediaService.streamingOkHttpClient)
             .setDefaultRequestProperties(mapOf("Cache-Control" to "public, max-age=3600"))
-        ExoPlayer.Builder(context)
+        val dataSourceFactory = DefaultDataSource.Factory(context.applicationContext, httpFactory)
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 45_000,
+                /* bufferForPlaybackMs = */ 500,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_000
+            )
+            .build()
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        ExoPlayer.Builder(context.applicationContext)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ !muted)
             .build()
             .apply {
                 setMediaItem(MediaItem.fromUri(streamUrl))
                 volume = if (muted) 0f else 1f
                 repeatMode = if (loop) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
+                if (initialPositionMs > 0L) {
+                    seekTo(initialPositionMs)
+                }
                 playWhenReady = autoPlay
                 prepare()
             }
@@ -120,14 +169,27 @@ private fun rememberStreamingExoPlayer(
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (isPlaying && !tracked) {
-                    tracked = true
-                    onPlayStarted()
+                if (isPlaying) {
+                    if (!muted) {
+                        SharedAudioPlayerEngine.pauseIfPlaying()
+                    }
+                    if (!tracked) {
+                        tracked = true
+                        onPlayStarted()
+                    }
                 }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                val isExpired = httpCode == 404 || httpCode == 410
+                val msg = error.localizedMessage ?: "Video playback error (${error.errorCodeName})"
+                onPlayerError(msg, isExpired)
             }
         }
         player.addListener(listener)
         onDispose {
+            onDisposePosition(player.currentPosition.coerceAtLeast(0L))
             player.removeListener(listener)
             player.release()
         }
@@ -154,12 +216,15 @@ fun CloudAudioPlayerCard(
     onRetryResolve: () -> Unit,
     onPlayTracked: () -> Unit,
     onDownloadClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    localFileUri: String? = null,
+    isSavedInApp: Boolean = !localFileUri.isNullOrBlank(),
+    onDeleteClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val fileId = post.fileId.orEmpty()
     val readyResult = resolution as? MediaResolutionResult.Ready
-    val readyUrl = readyResult?.streamUrl
+    val readyUrl = localFileUri?.takeIf { it.isNotBlank() } ?: readyResult?.streamUrl
     val resolvedFileSize = post.fileSize ?: readyResult?.contentLength
     val postDurationMs = (post.durationSeconds ?: 0L).coerceAtLeast(0L) * 1000L
 
@@ -172,15 +237,16 @@ fun CloudAudioPlayerCard(
     val isActive = fileId.isNotEmpty() && playbackState.activeFileId == fileId
     val isPlaying = isActive && playbackState.isPlaying
     val isBuffering = isActive && playbackState.isBuffering
-    val isPreloaded = fileId in preloadedIds
+    val isPreloaded = isSavedInApp || (fileId in preloadedIds)
 
     var pendingPlay by remember(fileId) { mutableStateOf(false) }
+    var userAttemptedPlay by remember(fileId) { mutableStateOf(false) }
     var playbackSpeed by remember(fileId) { mutableFloatStateOf(1.0f) }
     var dragFraction by remember(fileId) { mutableStateOf<Float?>(null) }
 
-    // Step 1: Resolve Telegram CDN URL as soon as card enters viewport
-    LaunchedEffect(fileId) {
-        if (fileId.isNotEmpty()) {
+    // Step 1: Resolve Telegram CDN URL as soon as card enters viewport (skipped when already saved locally!)
+    LaunchedEffect(fileId, localFileUri) {
+        if (fileId.isNotEmpty() && localFileUri.isNullOrBlank()) {
             onRequestResolve()
         }
     }
@@ -481,6 +547,7 @@ fun CloudAudioPlayerCard(
                 ) {
                     FilledIconButton(
                         onClick = {
+                            userAttemptedPlay = true
                             SharedAudioPlayerEngine.clearError(fileId)
                             if (!readyUrl.isNullOrBlank() && fileId.isNotEmpty()) {
                                 if (!isPlaying) onPlayTracked()
@@ -558,19 +625,47 @@ fun CloudAudioPlayerCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    DownloadIconAction(
-                        downloadState = downloadState,
-                        strings = strings,
-                        onClick = onDownloadClick
-                    )
+                    if (onDeleteClick != null) {
+                        IconButton(
+                            onClick = onDeleteClick,
+                            modifier = Modifier.testTag("delete_download_${fileId.take(8)}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Delete,
+                                contentDescription = strings.deleteDownload,
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    } else {
+                        DownloadIconAction(
+                            downloadState = downloadState,
+                            isSavedInApp = isSavedInApp,
+                            strings = strings,
+                            onClick = onDownloadClick
+                        )
+                    }
                 }
             }
 
+            DownloadProgressBarSection(
+                downloadState = downloadState,
+                strings = strings
+            )
+
+            val visibleAudioResolutionError = when {
+                isSavedInApp -> null
+                resolution is MediaResolutionResult.MissingToken -> resolution
+                resolution is MediaResolutionResult.FileTooBig -> resolution
+                userAttemptedPlay -> resolution
+                else -> null
+            }
+
             MediaErrorBannerIfNeeded(
-                resolution = resolution,
+                resolution = visibleAudioResolutionError,
                 playerError = playerError,
                 strings = strings,
                 onRetry = {
+                    userAttemptedPlay = true
                     SharedAudioPlayerEngine.clearError(fileId)
                     onRetryResolve()
                 }
@@ -598,16 +693,54 @@ fun CloudVideoPlayerCard(
     resolution: MediaResolutionResult?,
     downloadState: DownloadProgressState?,
     mediaService: TelegramMediaService,
+    imageLoader: ImageLoader,
     strings: AppStrings,
     onRequestResolve: () -> Unit,
     onRetryResolve: () -> Unit,
     onPlayTracked: () -> Unit,
     onDownloadClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    localFileUri: String? = null,
+    isSavedInApp: Boolean = !localFileUri.isNullOrBlank(),
+    onDeleteClick: (() -> Unit)? = null
 ) {
+    val context = LocalContext.current
     var streamStarted by remember(post.fileId) { mutableStateOf(false) }
     var showFullscreen by remember(post.fileId) { mutableStateOf(false) }
-    val readyUrl = (resolution as? MediaResolutionResult.Ready)?.streamUrl
+    var savedPositionMs by remember(post.fileId) { mutableLongStateOf(0L) }
+    var videoPlayerError by remember(post.fileId) { mutableStateOf<String?>(null) }
+    var autoRetriedExpired by remember(post.fileId) { mutableStateOf(false) }
+    var thumbnailUrl by remember(post.thumbnailFileId) { mutableStateOf<String?>(null) }
+
+    // Resolve lightweight video cover thumbnail (<20 KB) when available
+    LaunchedEffect(post.thumbnailFileId) {
+        val thumbId = post.thumbnailFileId
+        if (!thumbId.isNullOrBlank()) {
+            val res = mediaService.resolveStreamUrl(thumbId, verifyWithHead = false)
+            if (res is MediaResolutionResult.Ready) {
+                thumbnailUrl = res.streamUrl
+            }
+        }
+    }
+
+    val readyUrl = localFileUri?.takeIf { it.isNotBlank() } ?: (resolution as? MediaResolutionResult.Ready)?.streamUrl
+    val isKnownTooBig = !isSavedInApp && (
+        resolution is MediaResolutionResult.FileTooBig ||
+            (post.fileSize ?: 0L) > 20L * 1024L * 1024L
+        )
+    val effectiveResolution = if (isKnownTooBig && resolution == null) {
+        MediaResolutionResult.FileTooBig
+    } else if (isSavedInApp) {
+        null
+    } else {
+        resolution
+    }
+    val hasResolutionError = effectiveResolution != null && effectiveResolution !is MediaResolutionResult.Ready
+    val videoTitle = post.title?.trim()?.takeIf { it.isNotEmpty() }
+        ?: post.fileName?.substringBeforeLast('.')?.trim()?.takeIf { it.isNotEmpty() }
+        ?: post.caption?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        ?: strings.videoLabel
+    val telegramBotUrl = remember { mediaService.buildEditInBotUrl() }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -624,15 +757,95 @@ fun CloudVideoPlayerCard(
                     .background(Color(0xFF070B10)),
                 contentAlignment = Alignment.Center
             ) {
-                if (!streamStarted) {
+                if (isKnownTooBig) {
+                    if (thumbnailUrl != null) {
+                        AsyncImage(
+                            model = ImageRequest.Builder(context).data(thumbnailUrl).crossfade(true).build(),
+                            imageLoader = imageLoader,
+                            contentDescription = videoTitle,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.68f))
+                        )
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VideocamOff,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.9f),
+                            modifier = Modifier.size(34.dp)
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = post.fileSize?.let {
+                                "${BotTreeHelper.formatFileSize(it)} • > 20 MB"
+                            } ?: "> 20 MB",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = MonoFontFamily,
+                            color = Color.White
+                        )
+                        if (telegramBotUrl != null) {
+                            Spacer(Modifier.height(10.dp))
+                            Button(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(telegramBotUrl))
+                                        )
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.testTag("video_open_telegram_${post.fileId.orEmpty().take(8)}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(text = strings.watchInTelegram)
+                            }
+                        }
+                    }
+                } else if (!streamStarted || hasResolutionError || videoPlayerError != null) {
+                    if (thumbnailUrl != null) {
+                        AsyncImage(
+                            model = ImageRequest.Builder(context).data(thumbnailUrl).crossfade(true).build(),
+                            imageLoader = imageLoader,
+                            contentDescription = videoTitle,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.42f))
+                        )
+                    }
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                         modifier = Modifier
                             .fillMaxSize()
                             .clickable {
+                                videoPlayerError = null
+                                autoRetriedExpired = false
                                 streamStarted = true
-                                onRequestResolve()
+                                if (hasResolutionError) {
+                                    onRetryResolve()
+                                } else {
+                                    onRequestResolve()
+                                }
                             }
                             .testTag("video_stream_trigger_${post.fileId.orEmpty().take(8)}")
                     ) {
@@ -654,24 +867,41 @@ fun CloudVideoPlayerCard(
                         Text(
                             text = strings.videoStream,
                             style = MaterialTheme.typography.labelLarge,
-                            color = Color.White
+                            color = Color.White,
+                            textAlign = TextAlign.Center
                         )
-                        post.fileSize?.let {
+                        val subtitleParts = listOfNotNull(
+                            post.durationSeconds?.takeIf { it > 0L }?.let { formatDurationMs(it * 1000L) },
+                            post.fileSize?.takeIf { it > 0L }?.let { BotTreeHelper.formatFileSize(it) }
+                        )
+                        if (subtitleParts.isNotEmpty()) {
+                            Spacer(Modifier.height(2.dp))
                             Text(
-                                text = BotTreeHelper.formatFileSize(it),
+                                text = subtitleParts.joinToString(" • "),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.7f)
+                                fontFamily = MonoFontFamily,
+                                color = Color.White.copy(alpha = 0.8f)
                             )
                         }
                     }
-                } else if (readyUrl == null && resolution == null) {
+                } else if (readyUrl == null) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                } else if (readyUrl != null && !showFullscreen) {
+                } else if (!showFullscreen) {
                     val exoPlayer = rememberStreamingExoPlayer(
                         mediaService = mediaService,
                         streamUrl = readyUrl,
                         autoPlay = true,
-                        onPlayStarted = onPlayTracked
+                        initialPositionMs = savedPositionMs,
+                        onPlayStarted = onPlayTracked,
+                        onDisposePosition = { pos -> savedPositionMs = pos },
+                        onPlayerError = { msg, isExpired ->
+                            if (isExpired && !autoRetriedExpired) {
+                                autoRetriedExpired = true
+                                onRetryResolve()
+                            } else {
+                                videoPlayerError = msg
+                            }
+                        }
                     )
                     if (exoPlayer != null) {
                         AndroidView(
@@ -691,7 +921,10 @@ fun CloudVideoPlayerCard(
                             modifier = Modifier.fillMaxSize()
                         )
                         IconButton(
-                            onClick = { showFullscreen = true },
+                            onClick = {
+                                savedPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                showFullscreen = true
+                            },
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(6.dp)
@@ -713,27 +946,51 @@ fun CloudVideoPlayerCard(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = post.displayTitle,
+                        text = videoTitle,
                         style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    DownloadIconAction(
-                        downloadState = downloadState,
-                        strings = strings,
-                        onClick = onDownloadClick
-                    )
+                    if (onDeleteClick != null) {
+                        IconButton(
+                            onClick = onDeleteClick,
+                            modifier = Modifier.testTag("delete_download_${post.fileId.orEmpty().take(8)}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Delete,
+                                contentDescription = strings.deleteDownload,
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    } else if (!isKnownTooBig) {
+                        DownloadIconAction(
+                            downloadState = downloadState,
+                            isSavedInApp = isSavedInApp,
+                            strings = strings,
+                            onClick = onDownloadClick
+                        )
+                    }
                 }
 
-                MediaErrorBannerIfNeeded(
-                    resolution = if (streamStarted) resolution else null,
-                    playerError = null,
-                    strings = strings,
-                    onRetry = onRetryResolve
+                DownloadProgressBarSection(
+                    downloadState = downloadState,
+                    strings = strings
                 )
 
-                if (!post.caption.isNullOrBlank()) {
+                MediaErrorBannerIfNeeded(
+                    resolution = if (streamStarted || isKnownTooBig) effectiveResolution else null,
+                    playerError = videoPlayerError,
+                    strings = strings,
+                    onRetry = {
+                        videoPlayerError = null
+                        autoRetriedExpired = false
+                        streamStarted = true
+                        onRetryResolve()
+                    }
+                )
+
+                if (!post.caption.isNullOrBlank() && post.caption.trim() != videoTitle) {
                     Spacer(Modifier.height(6.dp))
                     MarkdownText(
                         markdown = post.caption,
@@ -757,7 +1014,9 @@ fun CloudVideoPlayerCard(
                 val fsPlayer = rememberStreamingExoPlayer(
                     mediaService = mediaService,
                     streamUrl = readyUrl,
-                    autoPlay = true
+                    autoPlay = true,
+                    initialPositionMs = savedPositionMs,
+                    onDisposePosition = { pos -> savedPositionMs = pos }
                 )
                 if (fsPlayer != null) {
                     AndroidView(
@@ -898,24 +1157,123 @@ fun CloudAnimationCard(
 }
 
 @Composable
+fun DownloadProgressBarSection(
+    downloadState: DownloadProgressState?,
+    strings: AppStrings,
+    modifier: Modifier = Modifier
+) {
+    var lastActiveState by remember { mutableStateOf<DownloadProgressState?>(null) }
+    if (downloadState?.inProgress == true) {
+        lastActiveState = downloadState
+    }
+
+    AnimatedVisibility(
+        visible = downloadState?.inProgress == true,
+        enter = fadeIn(tween(150)) + expandVertically(tween(200)),
+        exit = fadeOut(tween(150)) + shrinkVertically(tween(200)),
+        modifier = modifier
+    ) {
+        val state = (if (downloadState?.inProgress == true) downloadState else lastActiveState)
+            ?: return@AnimatedVisibility
+        val hasKnownTotal = state.totalBytes > 0L
+        val rawFraction = if (hasKnownTotal && state.bytesRead > 0L) {
+            (state.bytesRead.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val animatedFraction by animateFloatAsState(
+            targetValue = rawFraction,
+            animationSpec = tween(durationMillis = 120),
+            label = "download_progress"
+        )
+        val percent = (rawFraction * 100f).toInt().coerceIn(0, 100)
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp)
+                .testTag("download_progress_bar")
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val statusDetail = when {
+                    hasKnownTotal && state.bytesRead > 0L ->
+                        "${strings.downloading} (${BotTreeHelper.formatFileSize(state.bytesRead)} / ${BotTreeHelper.formatFileSize(state.totalBytes)})"
+                    state.bytesRead > 0L ->
+                        "${strings.downloading} (${BotTreeHelper.formatFileSize(state.bytesRead)})"
+                    else -> strings.downloading
+                }
+                Text(
+                    text = statusDetail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (hasKnownTotal && state.bytesRead > 0L) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "$percent%",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            if (hasKnownTotal && state.bytesRead > 0L) {
+                LinearProgressIndicator(
+                    progress = { animatedFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                    strokeCap = StrokeCap.Round
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                    strokeCap = StrokeCap.Round
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun DownloadIconAction(
     downloadState: DownloadProgressState?,
     strings: AppStrings,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    isSavedInApp: Boolean = false
 ) {
+    val isDownloading = downloadState?.inProgress == true
+    val isCompleted = isSavedInApp || (!isDownloading && !downloadState?.completedName.isNullOrBlank())
     IconButton(
         onClick = onClick,
-        enabled = downloadState?.inProgress != true
+        enabled = !isDownloading
     ) {
-        if (downloadState?.inProgress == true) {
+        if (isDownloading) {
             CircularProgressIndicator(
                 modifier = Modifier.size(20.dp),
                 strokeWidth = 2.dp
             )
         } else {
             Icon(
-                imageVector = Icons.Filled.Download,
-                contentDescription = strings.download,
+                imageVector = if (isCompleted) Icons.Filled.DownloadDone else Icons.Filled.Download,
+                contentDescription = if (isCompleted) strings.savedInAppBadge else strings.download,
                 tint = MaterialTheme.colorScheme.primary
             )
         }
@@ -931,6 +1289,7 @@ fun MediaErrorBannerIfNeeded(
 ) {
     val message = playerError ?: when (resolution) {
         MediaResolutionResult.MissingToken -> strings.botTokenMissingBanner
+        MediaResolutionResult.FileTooBig -> strings.fileTooBig20Mb
         MediaResolutionResult.Gone410 -> strings.mediaGone410
         MediaResolutionResult.RateLimited -> "Rate limit reached (60/min). Please wait."
         is MediaResolutionResult.Error -> resolution.message
@@ -965,7 +1324,7 @@ fun MediaErrorBannerIfNeeded(
                     color = MaterialTheme.colorScheme.onErrorContainer
                 )
             }
-            if (resolution !is MediaResolutionResult.MissingToken) {
+            if (resolution !is MediaResolutionResult.MissingToken && resolution !is MediaResolutionResult.FileTooBig) {
                 IconButton(onClick = onRetry) {
                     Icon(
                         imageVector = Icons.Filled.Refresh,
