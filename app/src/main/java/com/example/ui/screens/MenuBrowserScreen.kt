@@ -1,7 +1,9 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -34,6 +36,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -41,10 +44,15 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,6 +66,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -76,6 +85,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.ImageLoader
+import com.example.BuildConfig
+import com.example.data.AppSignatureHelper
+import com.example.data.AppUpdateInfo
 import com.example.data.BotData
 import com.example.data.BotTreeHelper
 import com.example.data.IndexedButton
@@ -87,6 +99,7 @@ import com.example.ui.components.LoadingSkeletonList
 import com.example.ui.components.PostCardItem
 import com.example.ui.theme.MonoFontFamily
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MenuHubScreen(
     viewModel: MenuHubViewModel,
@@ -103,6 +116,10 @@ fun MenuHubScreen(
     val savedDownloadsByFileId by viewModel.savedDownloadsByFileId.collectAsStateWithLifecycle()
     val resolvedMedia by viewModel.resolvedMedia.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
+    val preferences by viewModel.preferences.collectAsStateWithLifecycle()
+    val updateDownloadFailedRelease by viewModel.updateDownloadFailedRelease.collectAsStateWithLifecycle()
+    val updateDownloadStartedRelease by viewModel.updateDownloadStartedRelease.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var isSearchExpanded by remember { mutableStateOf(false) }
@@ -149,6 +166,12 @@ fun MenuHubScreen(
     val botData = (botDataState as? UiState.Success)?.data
     val hasContent = botData != null && (botData.mainPosts.isNotEmpty() || botData.buttons.any { !it.hidden })
     val totalSavedBytes = remember(savedDownloads) { savedDownloads.sumOf { it.fileSize } }
+    val installedSigningSha256 = remember(context) {
+        AppSignatureHelper.getInstalledSigningSha256(context)
+    }
+    val installedLastUpdateTimeMs = remember(context) {
+        AppSignatureHelper.getInstalledLastUpdateTimeMs(context)
+    }
 
     // Validate restored/active path against live Firestore data (gracefully steps up if a submenu was removed)
     LaunchedEffect(botData, currentPath) {
@@ -188,9 +211,17 @@ fun MenuHubScreen(
                     isSearchExpanded = isSearchExpanded,
                     searchQuery = searchQuery,
                     downloadsCount = savedDownloads.size,
+                    isRefreshing = isRefreshing,
                     strings = strings,
                     onBack = { viewModel.navigateUp() },
                     onSelectPath = { viewModel.navigateTo(it) },
+                    onRefresh = {
+                        viewModel.refreshMenuAndCheckUpdate(
+                            strings = strings,
+                            installedSigningSha256 = installedSigningSha256,
+                            installedLastUpdateTimeMs = installedLastUpdateTimeMs
+                        )
+                    },
                     onOpenDownloads = {
                         isSearchExpanded = false
                         showDownloadsScreen = true
@@ -202,11 +233,19 @@ fun MenuHubScreen(
                     },
                     onSearchQueryChange = { viewModel.updateSearchQuery(it) }
                 )
-            } else if (savedDownloads.isNotEmpty()) {
-                // Offline fallback bar so users can still open their saved in-app downloads without network
+            } else {
+                // Offline / empty fallback bar with manual refresh + saved downloads shortcut
                 OfflineDownloadsShortcutBar(
                     downloadsCount = savedDownloads.size,
+                    isRefreshing = isRefreshing,
                     strings = strings,
+                    onRefresh = {
+                        viewModel.refreshMenuAndCheckUpdate(
+                            strings = strings,
+                            installedSigningSha256 = installedSigningSha256,
+                            installedLastUpdateTimeMs = installedLastUpdateTimeMs
+                        )
+                    },
                     onOpenDownloads = { showDownloadsScreen = true }
                 )
             }
@@ -223,6 +262,53 @@ fun MenuHubScreen(
                     .fillMaxSize()
                     .widthIn(max = 760.dp)
             ) {
+                val remoteUpdate = botData?.appUpdate
+                val releaseNum = remoteUpdate?.effectiveReleaseNumber ?: 0
+                val isRetryOrSessionBanner = remoteUpdate != null && (
+                    updateDownloadFailedRelease == releaseNum ||
+                        updateDownloadStartedRelease == releaseNum
+                    )
+                val shouldShowUpdateBanner = remoteUpdate != null &&
+                    !showDownloadsScreen &&
+                    (
+                        remoteUpdate.shouldNotifyUser(
+                            handledOrDismissedRelease = preferences.lastAcknowledgedRelease,
+                            installedLastUpdateTimeMs = installedLastUpdateTimeMs
+                        ) || isRetryOrSessionBanner
+                    )
+
+                if (shouldShowUpdateBanner && remoteUpdate != null) {
+                    val signatureCompatible = remember(remoteUpdate.signingSha256, installedSigningSha256) {
+                        remoteUpdate.isSignatureCompatible(installedSigningSha256)
+                    }
+                    val isDownloadFailed = updateDownloadFailedRelease == releaseNum
+                    val isDownloadStarted = updateDownloadStartedRelease == releaseNum
+                    AppUpdateBannerCard(
+                        updateInfo = remoteUpdate,
+                        signatureCompatible = signatureCompatible,
+                        isDownloadFailed = isDownloadFailed,
+                        isDownloadStarted = isDownloadStarted,
+                        strings = strings,
+                        onUpdateClick = {
+                            if (signatureCompatible) {
+                                val launched = runCatching {
+                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(remoteUpdate.downloadUrl))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    context.startActivity(intent)
+                                    true
+                                }.getOrDefault(false)
+                                viewModel.onAppUpdateDownloadAttempt(
+                                    releaseNumber = releaseNum,
+                                    launchedSuccessfully = launched,
+                                    strings = strings
+                                )
+                            }
+                        },
+                        onDismissClick = {
+                            viewModel.dismissAppUpdate(releaseNum)
+                        }
+                    )
+                }
                 // Non-blocking notice if BOT_TOKEN secret is not configured yet
                 if (!viewModel.mediaService.hasValidBotToken()) {
                     Surface(
@@ -265,29 +351,56 @@ fun MenuHubScreen(
                         onAudioPlayTriggered = ensureNotificationPermissionIfNeeded,
                         modifier = Modifier.weight(1f)
                     )
-                } else when (val state = botDataState) {
-                    UiState.Loading -> LoadingSkeletonList()
-                    is UiState.Error -> {
-                        ErrorStateCard(
-                            message = state.message,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                    is UiState.Success -> {
-                        val data = state.data
-                        if (data == null || (data.mainPosts.isEmpty() && data.buttons.none { !it.hidden })) {
-                            EmptyBotMenuCard(
+                } else {
+                    PullToRefreshBox(
+                        isRefreshing = isRefreshing,
+                        onRefresh = {
+                            viewModel.refreshMenuAndCheckUpdate(
                                 strings = strings,
-                                modifier = Modifier.padding(16.dp)
+                                installedSigningSha256 = installedSigningSha256,
+                                installedLastUpdateTimeMs = installedLastUpdateTimeMs
                             )
-                        } else {
-                            // Main animated menu content (SPA-style transition without reload)
-                            AnimatedContent(
-                                targetState = Pair(currentPath, if (isSearchExpanded) searchQuery.trim() else ""),
-                                transitionSpec = { fadeIn() togetherWith fadeOut() },
-                                label = "menu_level_transition",
-                                modifier = Modifier.weight(1f)
-                            ) { (path, trimmedQuery) ->
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .testTag("menu_pull_to_refresh")
+                    ) {
+                        when (val state = botDataState) {
+                            UiState.Loading -> LoadingSkeletonList()
+                            is UiState.Error -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState())
+                                ) {
+                                    ErrorStateCard(
+                                        message = state.message,
+                                        modifier = Modifier.padding(16.dp)
+                                    )
+                                }
+                            }
+                            is UiState.Success -> {
+                                val data = state.data
+                                if (data == null || (data.mainPosts.isEmpty() && data.buttons.none { !it.hidden })) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                    ) {
+                                        EmptyBotMenuCard(
+                                            strings = strings,
+                                            modifier = Modifier.padding(16.dp)
+                                        )
+                                    }
+                                } else {
+                                    // Main animated menu content (SPA-style transition without reload)
+                                    AnimatedContent(
+                                        targetState = Pair(currentPath, if (isSearchExpanded) searchQuery.trim() else ""),
+                                        transitionSpec = { fadeIn() togetherWith fadeOut() },
+                                        label = "menu_level_transition",
+                                        modifier = Modifier.fillMaxSize()
+                                    ) { (path, trimmedQuery) ->
                                 if (trimmedQuery.isNotEmpty()) {
                                     val matches = remember(data, trimmedQuery, strings.mainMenu) {
                                         BotTreeHelper.searchButtons(
@@ -444,6 +557,8 @@ fun MenuHubScreen(
                                                 }
                                             }
                                         }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -456,9 +571,134 @@ fun MenuHubScreen(
 }
 
 @Composable
+private fun AppUpdateBannerCard(
+    updateInfo: AppUpdateInfo,
+    signatureCompatible: Boolean,
+    isDownloadFailed: Boolean,
+    isDownloadStarted: Boolean,
+    strings: AppStrings,
+    onUpdateClick: () -> Unit,
+    onDismissClick: () -> Unit
+) {
+    val isErrorState = !signatureCompatible || isDownloadFailed
+    val containerColor = if (isErrorState) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.primaryContainer
+    }
+    val contentColor = if (isErrorState) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    }
+
+    val releaseLabel = buildString {
+        append(updateInfo.effectiveTitle.ifBlank { "Update ${updateInfo.effectiveReleaseNumber}" })
+        if (updateInfo.effectiveTag.isNotBlank() && !contains(updateInfo.effectiveTag, ignoreCase = true)) {
+            append(" • ")
+            append(updateInfo.effectiveTag)
+        }
+    }
+
+    val subtitleText = when {
+        !signatureCompatible -> strings.appUpdateSignatureMismatch
+        isDownloadFailed -> strings.appUpdateDownloadFailed
+        isDownloadStarted -> strings.appUpdateDownloadStarted
+        else -> updateInfo.releaseNotes
+    }
+
+    val actionLabel = if (isDownloadFailed || isDownloadStarted) {
+        strings.retry
+    } else {
+        strings.appUpdateAction
+    }
+
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .testTag("app_update_banner")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.SystemUpdate,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(24.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "${strings.appUpdateAvailableTitle} ($releaseLabel)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = contentColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (subtitleText.isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = subtitleText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = contentColor.copy(alpha = 0.88f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onDismissClick,
+                    modifier = Modifier.testTag("app_update_dismiss_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = strings.appUpdateDismiss,
+                        tint = contentColor
+                    )
+                }
+            }
+            if (signatureCompatible) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 8.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Button(
+                        onClick = onUpdateClick,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("app_update_button")
+                    ) {
+                        Text(
+                            text = actionLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun OfflineDownloadsShortcutBar(
     downloadsCount: Int,
+    isRefreshing: Boolean,
     strings: AppStrings,
+    onRefresh: () -> Unit,
     onOpenDownloads: () -> Unit
 ) {
     Surface(
@@ -471,19 +711,41 @@ private fun OfflineDownloadsShortcutBar(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 TextButton(
-                    onClick = onOpenDownloads,
-                    modifier = Modifier.testTag("offline_open_downloads_button")
+                    onClick = onRefresh,
+                    enabled = !isRefreshing,
+                    modifier = Modifier.testTag("offline_refresh_menu_button")
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.DownloadForOffline,
-                        contentDescription = strings.downloadsTitle,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    if (isRefreshing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = strings.refreshMenu,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                     Spacer(Modifier.width(6.dp))
-                    Text("${strings.downloadsTitle} ($downloadsCount)")
+                    Text(strings.refreshMenu)
+                }
+                if (downloadsCount > 0) {
+                    TextButton(
+                        onClick = onOpenDownloads,
+                        modifier = Modifier.testTag("offline_open_downloads_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DownloadForOffline,
+                            contentDescription = strings.downloadsTitle,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("${strings.downloadsTitle} ($downloadsCount)")
+                    }
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -498,9 +760,11 @@ private fun CompactNavigationHeader(
     isSearchExpanded: Boolean,
     searchQuery: String,
     downloadsCount: Int,
+    isRefreshing: Boolean,
     strings: AppStrings,
     onBack: () -> Unit,
     onSelectPath: (List<Int>) -> Unit,
+    onRefresh: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenSearch: () -> Unit,
     onCloseSearch: () -> Unit,
@@ -633,6 +897,24 @@ private fun CompactNavigationHeader(
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
+                            }
+                        }
+
+                        IconButton(
+                            onClick = onRefresh,
+                            enabled = !isRefreshing,
+                            modifier = Modifier.testTag("refresh_menu_button")
+                        ) {
+                            if (isRefreshing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Refresh,
+                                    contentDescription = strings.refreshMenu
+                                )
                             }
                         }
 

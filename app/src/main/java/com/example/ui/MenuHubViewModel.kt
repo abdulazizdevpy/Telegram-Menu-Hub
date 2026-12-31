@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.AppPreferences
 import com.example.data.BotData
 import com.example.data.BotPost
@@ -105,6 +106,16 @@ class MenuHubViewModel(
 
     private val _snackbarMessage = MutableStateFlow<SnackbarNotice?>(null)
     val snackbarMessage: StateFlow<SnackbarNotice?> = _snackbarMessage.asStateFlow()
+
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    // Tracks in-session download retry / confirmation state per GitHub release number
+    private val _updateDownloadFailedRelease = MutableStateFlow<Int?>(null)
+    val updateDownloadFailedRelease: StateFlow<Int?> = _updateDownloadFailedRelease.asStateFlow()
+
+    private val _updateDownloadStartedRelease = MutableStateFlow<Int?>(null)
+    val updateDownloadStartedRelease: StateFlow<Int?> = _updateDownloadStartedRelease.asStateFlow()
 
     private fun postSnackbar(message: String) {
         _snackbarMessage.value = SnackbarNotice(message = message)
@@ -227,6 +238,66 @@ class MenuHubViewModel(
 
     fun consumeSnackbar() {
         _snackbarMessage.value = null
+    }
+
+    fun dismissAppUpdate(releaseNumber: Int) {
+        _updateDownloadFailedRelease.value = null
+        _updateDownloadStartedRelease.value = null
+        viewModelScope.launch {
+            runCatching { preferencesRepository.setDismissedUpdateRelease(releaseNumber) }
+        }
+    }
+
+    fun onAppUpdateDownloadAttempt(
+        releaseNumber: Int,
+        launchedSuccessfully: Boolean,
+        strings: AppStrings
+    ) {
+        if (launchedSuccessfully) {
+            _updateDownloadFailedRelease.value = null
+            _updateDownloadStartedRelease.value = releaseNumber
+            viewModelScope.launch {
+                runCatching { preferencesRepository.setHandledUpdateRelease(releaseNumber) }
+            }
+        } else {
+            _updateDownloadStartedRelease.value = null
+            _updateDownloadFailedRelease.value = releaseNumber
+            postSnackbar(strings.appUpdateDownloadFailed)
+        }
+    }
+
+    fun refreshMenuAndCheckUpdate(
+        strings: AppStrings,
+        installedSigningSha256: String? = null,
+        installedLastUpdateTimeMs: Long = 0L
+    ) {
+        if (_isRefreshing.value) return
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            try {
+                val result = repository.refreshFromServer()
+                result.onSuccess { refreshed ->
+                    _resolvedMedia.value = emptyMap()
+                    val remoteUpdate = refreshed?.appUpdate
+                    val acknowledgedRelease = preferences.value.lastAcknowledgedRelease
+                    val hasCompatibleUpdate = remoteUpdate != null &&
+                        remoteUpdate.shouldNotifyUser(
+                            handledOrDismissedRelease = acknowledgedRelease,
+                            installedLastUpdateTimeMs = installedLastUpdateTimeMs
+                        ) &&
+                        remoteUpdate.isSignatureCompatible(installedSigningSha256)
+                    if (hasCompatibleUpdate) {
+                        postSnackbar(strings.appUpdateAvailableToast)
+                    } else {
+                        postSnackbar(strings.menuRefreshedToast)
+                    }
+                }.onFailure {
+                    postSnackbar(strings.refreshOfflineToast)
+                }
+            } finally {
+                _isRefreshing.value = false
+            }
+        }
     }
 
     fun toggleDarkTheme() {

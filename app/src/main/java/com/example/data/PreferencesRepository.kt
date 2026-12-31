@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -17,8 +18,13 @@ private val Context.appPrefsDataStore: DataStore<Preferences> by preferencesData
 
 data class AppPreferences(
     val darkTheme: Boolean = true,
-    val arabicLocale: Boolean = true
-)
+    val arabicLocale: Boolean = true,
+    val dismissedUpdateRelease: Int = 0,
+    val handledUpdateRelease: Int = 0
+) {
+    val lastAcknowledgedRelease: Int
+        get() = maxOf(dismissedUpdateRelease, handledUpdateRelease)
+}
 
 data class SavedMenuNavigationState(
     val currentPath: List<Int> = emptyList(),
@@ -32,12 +38,16 @@ class PreferencesRepository(private val context: Context) {
         val ARABIC_LOCALE = booleanPreferencesKey("arabic_locale")
         val LAST_MENU_PATH = stringPreferencesKey("last_menu_path")
         val MENU_HISTORY_STACK = stringPreferencesKey("menu_history_stack")
+        val DISMISSED_UPDATE_RELEASE = intPreferencesKey("dismissed_update_release")
+        val HANDLED_UPDATE_RELEASE = intPreferencesKey("handled_update_release")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.appPrefsDataStore.data.map { prefs ->
         AppPreferences(
             darkTheme = prefs[Keys.DARK_THEME] ?: true,
-            arabicLocale = prefs[Keys.ARABIC_LOCALE] ?: true
+            arabicLocale = prefs[Keys.ARABIC_LOCALE] ?: true,
+            dismissedUpdateRelease = prefs[Keys.DISMISSED_UPDATE_RELEASE] ?: 0,
+            handledUpdateRelease = prefs[Keys.HANDLED_UPDATE_RELEASE] ?: 0
         )
     }
 
@@ -75,6 +85,26 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setArabicLocale(enabled: Boolean) {
         context.appPrefsDataStore.edit { it[Keys.ARABIC_LOCALE] = enabled }
+    }
+
+    suspend fun setDismissedUpdateRelease(releaseNumber: Int) {
+        if (releaseNumber <= 0) return
+        context.appPrefsDataStore.edit { prefs ->
+            val current = prefs[Keys.DISMISSED_UPDATE_RELEASE] ?: 0
+            if (releaseNumber > current) {
+                prefs[Keys.DISMISSED_UPDATE_RELEASE] = releaseNumber
+            }
+        }
+    }
+
+    suspend fun setHandledUpdateRelease(releaseNumber: Int) {
+        if (releaseNumber <= 0) return
+        context.appPrefsDataStore.edit { prefs ->
+            val current = prefs[Keys.HANDLED_UPDATE_RELEASE] ?: 0
+            if (releaseNumber > current) {
+                prefs[Keys.HANDLED_UPDATE_RELEASE] = releaseNumber
+            }
+        }
     }
 
     private fun encodePath(path: List<Int>): String = path.joinToString(",")

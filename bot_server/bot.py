@@ -168,11 +168,78 @@ class BotManager:
                 return
             try:
                 doc_ref = db.collection("bot").document("data")
-                doc_ref.set(self.data)
+                # Only merge bot menu fields so externally published `app_update` metadata
+                # (e.g. from GitHub Actions auto-release) is never overwritten by menu edits.
+                menu_keys = (
+                    "bot_state",
+                    "main_posts",
+                    "buttons",
+                    "buttons_layout",
+                    "buttons_layout_user",
+                )
+                payload = {k: self.data[k] for k in menu_keys if k in self.data}
+                doc_ref.set(payload, merge=True)
                 self.dirty = False
-                logger.info("Data saved to Firestore")
+                logger.info("Data saved to Firestore (merge-safe)")
             except Exception as e:
                 logger.error(f"Error flushing data to Firestore: {e}")
+
+    def publish_app_update(
+        self,
+        version_code: int,
+        download_url: str,
+        release_notes: str = "",
+        version_name: str = "",
+        signing_sha256: str = "",
+        release_tag: str = "",
+    ):
+        release_num = int(version_code)
+        title = version_name.strip() if version_name and version_name.strip() else f"Update {release_num}"
+        tag = release_tag.strip() if release_tag and release_tag.strip() else f"v{release_num}"
+        notes = release_notes.strip() if release_notes and release_notes.strip() else f"Application Update {release_num}"
+        now_iso = datetime.utcnow().isoformat() + "Z"
+        now_ms = int(time.time() * 1000)
+        payload = {
+            "release_number": release_num,
+            "release_tag": tag,
+            "release_title": title,
+            "latest_version_code": release_num,
+            "latest_version_name": title,
+            "download_url": download_url.strip(),
+            "release_notes": notes,
+            "published_at": now_iso,
+            "published_at_ms": now_ms,
+            "updated_at": now_iso,
+        }
+        if signing_sha256 and signing_sha256.strip():
+            payload["signing_sha256"] = signing_sha256.strip().upper()
+        with self._save_lock:
+            doc_ref = db.collection("bot").document("data")
+            doc_ref.set({"app_update": payload}, merge=True)
+            self.data["app_update"] = payload
+        logger.info(f"Published app_update {tag} ({title}) to Firestore")
+        return payload
+
+    def clear_app_update(self):
+        with self._save_lock:
+            doc_ref = db.collection("bot").document("data")
+            doc_ref.set({"app_update": firestore.DELETE_FIELD}, merge=True)
+            self.data.pop("app_update", None)
+        logger.info("Cleared app_update from Firestore")
+
+    def get_live_app_update(self):
+        try:
+            doc = db.collection("bot").document("data").get()
+            if doc.exists:
+                live_update = (doc.to_dict() or {}).get("app_update")
+                if live_update is not None:
+                    self.data["app_update"] = live_update
+                else:
+                    self.data.pop("app_update", None)
+                return live_update
+        except Exception as e:
+            logger.error(f"Error fetching live app_update: {e}")
+        return self.data.get("app_update")
 
     def is_admin(self, user_id):
         return PRIMARY_ADMIN != 0 and user_id == PRIMARY_ADMIN
@@ -2640,11 +2707,94 @@ async def handle_message(update, context):
             await send_temp_message(update, context, f"❌ Error\n{str(e)}")
 
 
+async def set_update_command(update, context):
+    try:
+        user_id = update.effective_user.id
+        if not bot_manager.is_admin(user_id):
+            return
+        args = context.args or []
+        if len(args) < 2:
+            await update.message.reply_text(
+                "📌 طريقة نشر تحديث للتطبيق:\n"
+                "/set_update <رقم_الإصدار> <رابط_التحميل> [ملاحظات التحديث]\n\n"
+                "مثال:\n"
+                "/set_update 2 https://example.com/app.apk تحسينات وميزات جديدة\n\n"
+                "ولإخفاء إشعار التحديث:\n"
+                "/clear_update"
+            )
+            return
+        try:
+            version_code = int(args[0])
+        except ValueError:
+            await update.message.reply_text("⚠️ رقم الإصدار يجب أن يكون رقماً صحيحاً (مثل: 2)")
+            return
+        download_url = args[1].strip()
+        if not (download_url.startswith("https://") or download_url.startswith("http://")):
+            await update.message.reply_text("⚠️ الرابط يجب أن يبدأ بـ https://")
+            return
+        release_notes = " ".join(args[2:]).strip() if len(args) > 2 else ""
+        bot_manager.publish_app_update(
+            version_code=version_code,
+            download_url=download_url,
+            release_notes=release_notes,
+        )
+        await update.message.reply_text(
+            f"✅ تم نشر تنبيه تحديث التطبيق (الإصدار {version_code}) وسيظهر فوراً في التطبيق."
+        )
+    except Exception as e:
+        logger.exception(f"Error in set_update_command: {e}")
+
+
+async def clear_update_command(update, context):
+    try:
+        user_id = update.effective_user.id
+        if not bot_manager.is_admin(user_id):
+            return
+        bot_manager.clear_app_update()
+        await update.message.reply_text("✅ تم إزالة تنبيه تحديث التطبيق.")
+    except Exception as e:
+        logger.exception(f"Error in clear_update_command: {e}")
+
+
+async def update_status_command(update, context):
+    try:
+        user_id = update.effective_user.id
+        if not bot_manager.is_admin(user_id):
+            return
+        info = bot_manager.get_live_app_update()
+        if not info:
+            await update.message.reply_text("ℹ️ لا يوجد تحديث منشور حالياً للتطبيق.")
+            return
+        rel_num = info.get("release_number") or info.get("latest_version_code", "?")
+        rel_title = info.get("release_title") or info.get("latest_version_name") or f"Update {rel_num}"
+        rel_tag = info.get("release_tag") or f"v{rel_num}"
+        dl_url = info.get("download_url", "")
+        notes = info.get("release_notes", "")
+        pub_at = info.get("published_at") or info.get("updated_at", "")
+        sha = info.get("signing_sha256", "")
+        lines = [
+            f"📱 آخر إصدار منشور: {rel_title} ({rel_tag} • رقم #{rel_num})",
+            f"🔗 رابط التحميل المباشر:\n{dl_url}",
+        ]
+        if notes:
+            lines.append(f"📝 ملاحظات الإصدار:\n{notes}")
+        if pub_at:
+            lines.append(f"🕒 تاريخ النشر: {pub_at}")
+        if sha:
+            lines.append(f"🔐 بصمة التوقيع (SHA-256): {sha[:16]}...")
+        await update.message.reply_text("\n\n".join(lines))
+    except Exception as e:
+        logger.exception(f"Error in update_status_command: {e}")
+
+
 def main():
     request = HTTPXRequest(connection_pool_size=8)
     application = ApplicationBuilder().token(TOKEN).request(request).build()
 
     application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("set_update", set_update_command))
+    application.add_handler(CommandHandler("clear_update", clear_update_command))
+    application.add_handler(CommandHandler("update_status", update_status_command))
     application.add_handler(CallbackQueryHandler(handle_callback_query))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(MessageHandler(

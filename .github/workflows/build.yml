@@ -1,26 +1,58 @@
-name: Build Android APK
+name: Build, Release & Auto-Update Android App
 
 on:
   push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
+    inputs:
+      release_notes:
+        description: "Optional extra release notes appended to 'Application Update N'"
+        required: false
+        default: ""
+        type: string
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-apk:
-    name: Build Installable APK
+  build-and-release:
+    name: Build, Verify, Release & Sync Bot
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Determine publish eligibility
+        id: mode
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository with full git tags
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
       - name: Accept Android SDK licenses
         run: |
@@ -42,10 +74,18 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           PRIMARY_ADMIN: ${{ secrets.PRIMARY_ADMIN }}
           TELEGRAM_BOT_USERNAME: ${{ secrets.TELEGRAM_BOT_USERNAME }}
+          SHOULD_RELEASE: ${{ steps.mode.outputs.should_release }}
         run: |
           CLEAN_TOKEN="$(printf '%s' "$BOT_TOKEN" | tr -d '\r\n' | xargs || true)"
           CLEAN_ADMIN="$(printf '%s' "$PRIMARY_ADMIN" | tr -d '\r\n' | xargs || true)"
           CLEAN_USER="$(printf '%s' "$TELEGRAM_BOT_USERNAME" | tr -d '\r\n' | xargs || true)"
+          if [ -n "$CLEAN_TOKEN" ]; then
+            echo "::add-mask::$CLEAN_TOKEN"
+          fi
+          if [ "$SHOULD_RELEASE" = "true" ] && [ -z "$CLEAN_TOKEN" ]; then
+            echo "::error::BOT_TOKEN secret is required for release builds so the app can stream/download Telegram media."
+            exit 1
+          fi
           {
             echo "BOT_TOKEN=${CLEAN_TOKEN:-YOUR_TELEGRAM_BOT_TOKEN}"
             echo "PRIMARY_ADMIN=${CLEAN_ADMIN:-8762461182}"
@@ -56,11 +96,13 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           FIRESTORE_DATABASE_ID: ${{ secrets.FIRESTORE_DATABASE_ID }}
+          SHOULD_RELEASE: ${{ steps.mode.outputs.should_release }}
         run: |
           python3 - << 'PYEOF'
           import base64, json, os, sys
 
           raw = os.environ.get("GOOGLE_SERVICES_JSON", "").strip()
+          should_release = os.environ.get("SHOULD_RELEASE", "false") == "true"
           target_path = "app/google-services.json"
           expected_pkg = "com.aistudio.telegrammenuhub.qwrtxz"
 
@@ -72,7 +114,10 @@ jobs:
               ]
 
           def write_placeholder(reason):
-              print(f"::warning::{reason} Using a CI placeholder google-services.json so APK compilation succeeds. Add your real Android google-services.json to GOOGLE_SERVICES_JSON in GitHub Secrets for live Firestore.")
+              if should_release:
+                  print(f"::error::{reason} Refusing to publish a Release with a placeholder google-services.json! Set the GOOGLE_SERVICES_JSON secret in GitHub.")
+                  sys.exit(1)
+              print(f"::warning::{reason} Using CI placeholder google-services.json for PR verification build.")
               placeholder = {
                   "project_info": {
                       "project_number": "100000000000",
@@ -83,9 +128,7 @@ jobs:
                       {
                           "client_info": {
                               "mobilesdk_app_id": "1:100000000000:android:1234567890abcdef123456",
-                              "android_client_info": {
-                                  "package_name": expected_pkg,
-                              },
+                              "android_client_info": {"package_name": expected_pkg},
                           },
                           "api_key": [{"current_key": "CI_PLACEHOLDER_API_KEY"}],
                           "services": {"appinvite_service": {"other_platform_oauth_client": []}},
@@ -97,47 +140,45 @@ jobs:
                   json.dump(placeholder, f, indent=2)
 
           if raw:
-              print(f"GOOGLE_SERVICES_JSON secret detected (length={len(raw)} chars).")
               data = None
               try:
                   data = json.loads(raw)
               except Exception:
                   try:
                       data = json.loads(base64.b64decode(raw).decode("utf-8"))
-                  except Exception as e:
-                      print(f"::error::GOOGLE_SERVICES_JSON secret is not valid JSON (or base64 JSON): {e}")
+                  except Exception as exc:
+                      print(f"::error::GOOGLE_SERVICES_JSON secret is not valid JSON (or base64 JSON): {exc}")
                       sys.exit(1)
 
               if data.get("type") == "service_account" or "private_key" in data:
-                  print("::error::Wrong file in GOOGLE_SERVICES_JSON secret! You pasted firebase_key.json (Service Account key). Please replace GOOGLE_SERVICES_JSON with the Android app's google-services.json from Firebase Console.")
+                  print("::error::Wrong file in GOOGLE_SERVICES_JSON! Put Android google-services.json here and place the Firebase Service Account JSON in FIREBASE_KEY_JSON.")
                   sys.exit(1)
 
               if "project_info" not in data or not isinstance(data.get("client"), list):
-                  print("::error::GOOGLE_SERVICES_JSON is missing 'project_info' or 'client' array. Make sure you pasted the full contents of google-services.json.")
+                  print("::error::GOOGLE_SERVICES_JSON is missing 'project_info' or 'client'.")
                   sys.exit(1)
 
               pkgs = extract_packages(data)
               if expected_pkg not in pkgs:
-                  print(f"::error::GOOGLE_SERVICES_JSON does not contain package_name '{expected_pkg}'. Found packages: {pkgs}.")
+                  print(f"::error::GOOGLE_SERVICES_JSON does not contain package '{expected_pkg}'. Found: {pkgs}.")
                   sys.exit(1)
 
               with open(target_path, "w", encoding="utf-8") as f:
                   json.dump(data, f, indent=2)
-              print(f"Configured valid app/google-services.json for project '{data['project_info'].get('project_id')}' (packages={pkgs}).")
+              print(f"Configured valid app/google-services.json for project '{data['project_info'].get('project_id')}'.")
           else:
-              print("GOOGLE_SERVICES_JSON secret is empty; checking repository app/google-services.json...")
               if os.path.exists(target_path):
                   try:
                       with open(target_path, "r", encoding="utf-8") as f:
                           existing = json.load(f)
                       pkgs = extract_packages(existing)
                       proj = existing.get("project_info", {}).get("project_id", "unknown")
-                      if expected_pkg in pkgs:
-                          print(f"Using valid repo app/google-services.json for project '{proj}'.")
+                      if expected_pkg in pkgs and proj != "remixed-project-id" and "placeholder" not in proj:
+                          print(f"Using valid repository app/google-services.json for project '{proj}'.")
                       else:
-                          write_placeholder(f"Repo app/google-services.json has mismatched packages {pkgs} (likely scrubbed by sync).")
+                          write_placeholder(f"Repository app/google-services.json is placeholder/mismatched (project='{proj}', packages={pkgs}).")
                   except Exception:
-                      write_placeholder("Repo app/google-services.json is invalid JSON.")
+                      write_placeholder("Repository app/google-services.json is invalid JSON.")
               else:
                   write_placeholder("GOOGLE_SERVICES_JSON secret is not set and app/google-services.json is missing.")
           PYEOF
@@ -208,7 +249,7 @@ jobs:
               shutil.copyfile(cache_path, target_path)
               source = "Cached fixed keystore (.ci-keystore/debug.keystore)"
           else:
-              print("::warning::No fixed keystore found in DEBUG_KEYSTORE_BASE64 secret, repo debug.keystore.base64, or cache. Generating a fixed keystore and caching it for future builds.")
+              print("::warning::No fixed keystore found in DEBUG_KEYSTORE_BASE64, debug.keystore.base64, or cache. Generating a fixed keystore and caching it for future releases.")
               subprocess.run(
                   [
                       "keytool", "-genkeypair", "-v",
@@ -232,18 +273,164 @@ jobs:
               stderr=subprocess.PIPE,
               text=True,
           )
-          sha1 = next((line.strip() for line in info.stdout.splitlines() if "SHA1:" in line), "SHA1: unknown")
+          sha256 = next((line.strip() for line in info.stdout.splitlines() if "SHA256:" in line), "SHA256: unknown")
           print(f"Using fixed signing keystore from: {source}")
-          print(f"Signing Certificate {sha1}")
+          print(f"Signing Certificate {sha256}")
           PYEOF
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon --no-configuration-cache -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.http.connectionTimeout=120000
+      - name: Build Signed Android APK (unchanged internal versionCode=1, versionName=1.0)
+        run: |
+          gradle :app:assembleDebug \
+            --no-daemon \
+            --no-configuration-cache \
+            -Dorg.gradle.internal.http.socketTimeout=120000 \
+            -Dorg.gradle.internal.http.connectionTimeout=120000
 
-      - name: Upload APK Artifact
+      - name: Verify APK exists, signature matches fixed keystore, and Android version is untouched
+        id: verify_apk
+        run: |
+          python3 scripts/ci_publish_update.py verify-apk \
+            --apk app/build/outputs/apk/debug/app-debug.apk \
+            --expected-package com.aistudio.telegrammenuhub.qwrtxz \
+            --expected-version-code 1 \
+            --expected-version-name 1.0 \
+            --expected-keystore debug.keystore \
+            --keystore-alias androiddebugkey \
+            --keystore-pass android \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload Verified Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: audio-library-apk
+          name: audio-library-apk-build-${{ github.run_number }}
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Install Firebase Admin SDK for release & bot sync
+        if: steps.mode.outputs.should_release == 'true'
+        run: python3 -m pip install --quiet --upgrade firebase-admin
+
+      - name: Compute next independent GitHub Release number (v1, v2, ...)
+        if: steps.mode.outputs.should_release == 'true'
+        id: next_rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FIREBASE_KEY_JSON: ${{ secrets.FIREBASE_KEY_JSON }}
+          FIRESTORE_DATABASE_ID: ${{ secrets.FIRESTORE_DATABASE_ID }}
+          CUSTOM_NOTES: ${{ inputs.release_notes }}
+        run: |
+          python3 scripts/ci_publish_update.py next-release \
+            --custom-notes "${CUSTOM_NOTES:-}" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Stage APK and create GitHub Release with duplicate guard
+        if: steps.mode.outputs.should_release == 'true'
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_NUMBER: ${{ steps.next_rel.outputs.release_number }}
+          RELEASE_TAG: ${{ steps.next_rel.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.next_rel.outputs.release_title }}
+          RELEASE_NOTES: ${{ steps.next_rel.outputs.release_notes }}
+          APK_NAME: ${{ steps.next_rel.outputs.apk_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '${RELEASE_TAG}' already exists. Refusing duplicate release."
+            exit 1
+          fi
+
+          if git rev-parse "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::error::Git tag '${RELEASE_TAG}' already exists. Refusing to reuse tag."
+            exit 1
+          fi
+
+          mkdir -p release-dist
+          APK_PATH="release-dist/${APK_NAME}"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_PATH"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::Staged APK '${APK_PATH}' is missing or empty."
+            exit 1
+          fi
+
+          printf '%s\n' "${RELEASE_NOTES}" > release_notes.txt
+
+          gh release create "$RELEASE_TAG" "$APK_PATH" \
+            --target "${GITHUB_SHA}" \
+            --title "${RELEASE_TITLE}" \
+            --notes-file release_notes.txt
+
+          # Verify asset upload completed and extract direct APK download URL
+          ASSET_INFO="$(gh release view "$RELEASE_TAG" --json url,publishedAt,assets)"
+          python3 - << 'PYEOF' "$ASSET_INFO" "$APK_NAME" "$RELEASE_TAG"
+          import json, os, sys
+
+          data = json.loads(sys.argv[1])
+          apk_name = sys.argv[2]
+          tag = sys.argv[3]
+          assets = data.get("assets") or []
+          matched = next((a for a in assets if a.get("name") == apk_name), None)
+          if not matched:
+              print(f"::error::Uploaded APK asset '{apk_name}' was not found on GitHub Release '{tag}'.")
+              sys.exit(1)
+          asset_size = int(matched.get("size") or 0)
+          if asset_size < 100_000:
+              print(f"::error::Uploaded APK asset size is invalid ({asset_size} bytes).")
+              sys.exit(1)
+          apk_url = (matched.get("url") or "").strip()
+          if not apk_url.startswith("https://github.com/") or "/releases/download/" not in apk_url:
+              repo = os.environ["GITHUB_REPOSITORY"]
+              apk_url = f"https://github.com/{repo}/releases/download/{tag}/{apk_name}"
+          release_url = (data.get("url") or "").strip()
+          published_at = (data.get("publishedAt") or "").strip()
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"apk_url={apk_url}\n")
+              out.write(f"release_url={release_url}\n")
+              out.write(f"published_at={published_at}\n")
+              out.write(f"uploaded_size={asset_size}\n")
+          print(f"Verified uploaded asset '{apk_name}' ({asset_size} bytes) at {apk_url}")
+          PYEOF
+
+      - name: Verify live APK URL, sync Bot Firestore (app_update), and notify admin
+        if: steps.mode.outputs.should_release == 'true'
+        env:
+          FIREBASE_KEY_JSON: ${{ secrets.FIREBASE_KEY_JSON }}
+          FIRESTORE_DATABASE_ID: ${{ secrets.FIRESTORE_DATABASE_ID }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          PRIMARY_ADMIN: ${{ secrets.PRIMARY_ADMIN }}
+          RELEASE_NUMBER: ${{ steps.next_rel.outputs.release_number }}
+          RELEASE_TAG: ${{ steps.next_rel.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.next_rel.outputs.release_title }}
+          RELEASE_NOTES: ${{ steps.next_rel.outputs.release_notes }}
+          APK_URL: ${{ steps.release.outputs.apk_url }}
+          PUBLISHED_AT: ${{ steps.release.outputs.published_at }}
+          SIGNING_SHA256: ${{ steps.verify_apk.outputs.signing_sha256 }}
+        run: |
+          python3 scripts/ci_publish_update.py publish-update \
+            --release-number "${RELEASE_NUMBER}" \
+            --release-tag "${RELEASE_TAG}" \
+            --release-title "${RELEASE_TITLE}" \
+            --download-url "${APK_URL}" \
+            --release-notes "${RELEASE_NOTES}" \
+            --published-at "${PUBLISHED_AT}" \
+            --signing-sha256 "${SIGNING_SHA256}"
+
+      - name: Write workflow summary
+        if: steps.mode.outputs.should_release == 'true'
+        run: |
+          {
+            echo "## ✅ تم البناء والنشر والتحديث التلقائي بنجاح"
+            echo ""
+            echo "| الحقل | القيمة |"
+            echo "|---|---|"
+            echo "| رقم النشر (Release #) | \`${{ steps.next_rel.outputs.release_number }}\` |"
+            echo "| Tag | \`${{ steps.next_rel.outputs.release_tag }}\` |"
+            echo "| Release Title | \`${{ steps.next_rel.outputs.release_title }}\` |"
+            echo "| Release Notes | ${{ steps.next_rel.outputs.release_notes }} |"
+            echo "| Android Internal Version | \`versionCode=1, versionName=1.0\` (بدون تغيير) |"
+            echo "| APK Asset | \`${{ steps.next_rel.outputs.apk_name }}\` (${{ steps.release.outputs.uploaded_size }} bytes) |"
+            echo "| Release Page | ${{ steps.release.outputs.release_url }} |"
+            echo "| Direct APK URL | ${{ steps.release.outputs.apk_url }} |"
+            echo "| Signing SHA-256 | \`${{ steps.verify_apk.outputs.signing_sha256 }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

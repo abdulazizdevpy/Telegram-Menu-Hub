@@ -118,12 +118,96 @@ data class MenuButton(
     )
 }
 
+data class AppUpdateInfo(
+    val releaseNumber: Int = 0,
+    val releaseTag: String = "",
+    val releaseTitle: String = "",
+    val latestVersionCode: Int = 0,
+    val latestVersionName: String = "",
+    val downloadUrl: String = "",
+    val releaseNotes: String = "",
+    val publishedAt: String = "",
+    val publishedAtMs: Long = 0L,
+    val signingSha256: String = ""
+) {
+    val effectiveReleaseNumber: Int
+        get() = if (releaseNumber > 0) releaseNumber else latestVersionCode
+
+    val effectiveTag: String
+        get() = releaseTag.ifBlank { if (effectiveReleaseNumber > 0) "v$effectiveReleaseNumber" else "" }
+
+    val effectiveTitle: String
+        get() = releaseTitle.ifBlank {
+            latestVersionName.ifBlank {
+                if (effectiveReleaseNumber > 0) "Update $effectiveReleaseNumber" else ""
+            }
+        }
+
+    fun isValidRelease(): Boolean =
+        effectiveReleaseNumber > 0 &&
+            (downloadUrl.startsWith("https://", ignoreCase = true) ||
+                downloadUrl.startsWith("http://", ignoreCase = true))
+
+    /**
+     * Determines whether this independent GitHub Release should be shown to the user
+     * without relying on Android's internal versionCode changing.
+     * - Suppresses already dismissed or handled releases.
+     * - Suppresses releases published BEFORE this APK was installed/updated on the device.
+     */
+    fun shouldNotifyUser(
+        handledOrDismissedRelease: Int,
+        installedLastUpdateTimeMs: Long
+    ): Boolean {
+        if (!isValidRelease()) return false
+        if (effectiveReleaseNumber <= handledOrDismissedRelease) return false
+        if (publishedAtMs > 0L && installedLastUpdateTimeMs > 0L &&
+            installedLastUpdateTimeMs >= publishedAtMs + INSTALL_TIME_GRACE_MS
+        ) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Verifies that the remote APK's signing certificate SHA-256 matches the installed app.
+     * If the remote metadata omits signing_sha256 (e.g. manual /set_update), compatibility is assumed.
+     */
+    fun isSignatureCompatible(installedSha256: String?): Boolean {
+        val remoteNormalized = AppSignatureHelper.normalizeSha256(signingSha256)
+        if (remoteNormalized.isEmpty()) return true
+        val localNormalized = AppSignatureHelper.normalizeSha256(installedSha256)
+        if (localNormalized.isEmpty()) return true
+        return remoteNormalized == localNormalized
+    }
+
+    fun toFirestoreMap(): Map<String, Any> {
+        val map = mutableMapOf<String, Any>(
+            "release_number" to effectiveReleaseNumber,
+            "release_tag" to effectiveTag,
+            "release_title" to effectiveTitle,
+            "latest_version_code" to effectiveReleaseNumber,
+            "latest_version_name" to effectiveTitle,
+            "download_url" to downloadUrl,
+            "release_notes" to releaseNotes
+        )
+        if (publishedAt.isNotBlank()) map["published_at"] = publishedAt
+        if (publishedAtMs > 0L) map["published_at_ms"] = publishedAtMs
+        if (signingSha256.isNotBlank()) map["signing_sha256"] = signingSha256
+        return map
+    }
+
+    companion object {
+        private const val INSTALL_TIME_GRACE_MS = 15_000L
+    }
+}
+
 data class BotData(
     val botState: String = "active",
     val mainPosts: List<BotPost> = emptyList(),
     val buttons: List<MenuButton> = emptyList(),
     val buttonsLayout: Map<String, List<Int>> = emptyMap(),
-    val buttonsLayoutUser: Map<String, List<Int>> = emptyMap()
+    val buttonsLayoutUser: Map<String, List<Int>> = emptyMap(),
+    val appUpdate: AppUpdateInfo? = null
 ) {
     val active: Boolean get() = botState.equals("active", ignoreCase = true)
 }
@@ -180,13 +264,39 @@ object BotTreeHelper {
         val buttonsRaw = raw["buttons"] as? List<*> ?: emptyList<Any?>()
         val layoutRaw = raw["buttons_layout"] as? Map<*, *> ?: emptyMap<Any?, Any?>()
         val layoutUserRaw = raw["buttons_layout_user"] as? Map<*, *> ?: emptyMap<Any?, Any?>()
+        val appUpdateRaw = raw["app_update"] as? Map<*, *>
 
         return BotData(
             botState = state,
             mainPosts = mainPostsRaw.mapNotNull { parsePost(it as? Map<*, *>) },
             buttons = buttonsRaw.mapNotNull { parseButton(it as? Map<*, *>) },
             buttonsLayout = parseLayoutMap(layoutRaw),
-            buttonsLayoutUser = parseLayoutMap(layoutUserRaw)
+            buttonsLayoutUser = parseLayoutMap(layoutUserRaw),
+            appUpdate = parseAppUpdate(appUpdateRaw)
+        )
+    }
+
+    private fun parseAppUpdate(raw: Map<*, *>?): AppUpdateInfo? {
+        if (raw == null) return null
+        val releaseNum = (raw["release_number"] as? Number)?.toInt()
+            ?: (raw["latest_version_code"] as? Number)?.toInt()
+            ?: 0
+        val downloadUrl = (raw["download_url"] as? String)?.trim().orEmpty()
+        if (releaseNum <= 0 || downloadUrl.isBlank()) return null
+        val versionCode = (raw["latest_version_code"] as? Number)?.toInt() ?: releaseNum
+        val title = (raw["release_title"] as? String)?.trim().orEmpty()
+        val versionName = (raw["latest_version_name"] as? String)?.trim().orEmpty()
+        return AppUpdateInfo(
+            releaseNumber = releaseNum,
+            releaseTag = (raw["release_tag"] as? String)?.trim().orEmpty(),
+            releaseTitle = title.ifBlank { versionName.ifBlank { "Update $releaseNum" } },
+            latestVersionCode = versionCode,
+            latestVersionName = versionName.ifBlank { title.ifBlank { "Update $releaseNum" } },
+            downloadUrl = downloadUrl,
+            releaseNotes = (raw["release_notes"] as? String)?.trim().orEmpty(),
+            publishedAt = (raw["published_at"] as? String)?.trim().orEmpty(),
+            publishedAtMs = (raw["published_at_ms"] as? Number)?.toLong() ?: 0L,
+            signingSha256 = (raw["signing_sha256"] as? String)?.trim().orEmpty()
         )
     }
 

@@ -48,7 +48,17 @@ data class AppStrings(
     val fileTooBig20Mb: String,
     val retry: String,
     val close: String,
-    val itemsCountLabel: String
+    val itemsCountLabel: String,
+    val refreshMenu: String,
+    val menuRefreshedToast: String,
+    val refreshOfflineToast: String,
+    val appUpdateAvailableTitle: String,
+    val appUpdateAction: String,
+    val appUpdateAvailableToast: String,
+    val appUpdateSignatureMismatch: String,
+    val appUpdateDismiss: String,
+    val appUpdateDownloadFailed: String,
+    val appUpdateDownloadStarted: String
 )
 
 fun appStrings(arabic: Boolean): AppStrings = if (arabic) {
@@ -100,7 +110,17 @@ fun appStrings(arabic: Boolean): AppStrings = if (arabic) {
         fileTooBig20Mb = "حجم الملف يتجاوز الحد الأقصى المسموح به في تيليجرام (20 ميجابايت) للتشغيل أو التنزيل المباشر.",
         retry = "إعادة المحاولة",
         close = "إغلاق",
-        itemsCountLabel = "عنصر"
+        itemsCountLabel = "عنصر",
+        refreshMenu = "تحديث القائمة",
+        menuRefreshedToast = "تم تحديث القائمة",
+        refreshOfflineToast = "تعذر التحديث — تحقق من الاتصال بالإنترنت",
+        appUpdateAvailableTitle = "يتوفر تحديث جديد للتطبيق",
+        appUpdateAction = "تحديث التطبيق",
+        appUpdateAvailableToast = "يتوفر تحديث جديد للتطبيق",
+        appUpdateSignatureMismatch = "توقيع التحديث لا يطابق النسخة المثبتة حالياً. تواصل مع المسؤول قبل التثبيت.",
+        appUpdateDismiss = "إغلاق إشعار التحديث",
+        appUpdateDownloadFailed = "تعذر فتح رابط التنزيل. يمكنك إعادة المحاولة الآن.",
+        appUpdateDownloadStarted = "تم فتح رابط التنزيل. إذا لم يبدأ التنزيل اضغط إعادة المحاولة."
     )
 } else {
     AppStrings(
@@ -151,6 +171,16 @@ fun appStrings(arabic: Boolean): AppStrings = if (arabic) {
         fileTooBig20Mb = "File exceeds Telegram's 20 MB limit for direct playback and download.",
         retry = "Retry",
         close = "Close",
-        itemsCountLabel = "items"
+        itemsCountLabel = "items",
+        refreshMenu = "Refresh menu",
+        menuRefreshedToast = "Menu updated",
+        refreshOfflineToast = "Couldn't refresh — check your internet connection",
+        appUpdateAvailableTitle = "A new app update is available",
+        appUpdateAction = "Update app",
+        appUpdateAvailableToast = "A new app update is available",
+        appUpdateSignatureMismatch = "This update's signing key does not match the installed app. Contact the admin before installing.",
+        appUpdateDismiss = "Dismiss update notice",
+        appUpdateDownloadFailed = "Couldn't open the APK download link. Tap Retry to try again.",
+        appUpdateDownloadStarted = "Download link opened. Tap Retry if the download did not start."
     )
 }

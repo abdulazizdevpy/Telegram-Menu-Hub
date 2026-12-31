@@ -61,6 +61,9 @@ class BotMenuLocalCache(context: Context) {
 
         root.put("buttons_layout", layoutToJsonObject(data.buttonsLayout))
         root.put("buttons_layout_user", layoutToJsonObject(data.buttonsLayoutUser))
+        data.appUpdate?.let { update ->
+            root.put("app_update", mapToJsonObject(update.toFirestoreMap()))
+        }
         return root
     }
 
