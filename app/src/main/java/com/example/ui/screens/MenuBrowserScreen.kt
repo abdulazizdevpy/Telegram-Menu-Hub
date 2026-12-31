@@ -44,8 +44,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.Badge
@@ -120,10 +120,12 @@ fun MenuHubScreen(
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val updateDownloadFailedRelease by viewModel.updateDownloadFailedRelease.collectAsStateWithLifecycle()
     val updateDownloadStartedRelease by viewModel.updateDownloadStartedRelease.collectAsStateWithLifecycle()
+    val appUpdatePanelState by viewModel.appUpdatePanelState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var isSearchExpanded by remember { mutableStateOf(false) }
     var showDownloadsScreen by remember { mutableStateOf(false) }
+    var showSettingsScreen by remember { mutableStateOf(false) }
     var notificationPermissionPrompted by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -173,6 +175,27 @@ fun MenuHubScreen(
         AppSignatureHelper.getInstalledLastUpdateTimeMs(context)
     }
 
+    val hasAvailableUpdateBadge = remember(botData?.appUpdate, preferences.lastAcknowledgedRelease, installedLastUpdateTimeMs, installedSigningSha256) {
+        val remote = botData?.appUpdate
+        remote != null &&
+            remote.shouldNotifyUser(
+                handledOrDismissedRelease = preferences.lastAcknowledgedRelease,
+                installedLastUpdateTimeMs = installedLastUpdateTimeMs
+            ) &&
+            remote.isSignatureCompatible(installedSigningSha256)
+    }
+
+    // Sync Settings screen with live Firestore release info when opened
+    LaunchedEffect(showSettingsScreen, botData?.appUpdate) {
+        if (showSettingsScreen) {
+            viewModel.syncSettingsWithCurrentBotUpdate(
+                remoteUpdate = botData?.appUpdate,
+                installedSigningSha256 = installedSigningSha256,
+                installedLastUpdateTimeMs = installedLastUpdateTimeMs
+            )
+        }
+    }
+
     // Validate restored/active path against live Firestore data (gracefully steps up if a submenu was removed)
     LaunchedEffect(botData, currentPath) {
         if (botData != null && currentPath.isNotEmpty()) {
@@ -180,9 +203,10 @@ fun MenuHubScreen(
         }
     }
 
-    // Native Android Back gesture closes downloads/search first, then steps back through saved menu stages
-    BackHandler(enabled = showDownloadsScreen || isSearchExpanded || currentPath.isNotEmpty()) {
+    // Native Android Back gesture closes settings/downloads/search first, then steps back through saved menu stages
+    BackHandler(enabled = showSettingsScreen || showDownloadsScreen || isSearchExpanded || currentPath.isNotEmpty()) {
         when {
+            showSettingsScreen -> showSettingsScreen = false
             showDownloadsScreen -> showDownloadsScreen = false
             isSearchExpanded -> {
                 isSearchExpanded = false
@@ -197,7 +221,12 @@ fun MenuHubScreen(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            if (showDownloadsScreen) {
+            if (showSettingsScreen) {
+                SettingsTopBar(
+                    strings = strings,
+                    onBack = { showSettingsScreen = false }
+                )
+            } else if (showDownloadsScreen) {
                 InAppDownloadsTopBar(
                     downloadsCount = savedDownloads.size,
                     totalBytes = totalSavedBytes,
@@ -211,16 +240,13 @@ fun MenuHubScreen(
                     isSearchExpanded = isSearchExpanded,
                     searchQuery = searchQuery,
                     downloadsCount = savedDownloads.size,
-                    isRefreshing = isRefreshing,
+                    hasUpdateBadge = hasAvailableUpdateBadge,
                     strings = strings,
                     onBack = { viewModel.navigateUp() },
                     onSelectPath = { viewModel.navigateTo(it) },
-                    onRefresh = {
-                        viewModel.refreshMenuAndCheckUpdate(
-                            strings = strings,
-                            installedSigningSha256 = installedSigningSha256,
-                            installedLastUpdateTimeMs = installedLastUpdateTimeMs
-                        )
+                    onOpenSettings = {
+                        isSearchExpanded = false
+                        showSettingsScreen = true
                     },
                     onOpenDownloads = {
                         isSearchExpanded = false
@@ -234,18 +260,12 @@ fun MenuHubScreen(
                     onSearchQueryChange = { viewModel.updateSearchQuery(it) }
                 )
             } else {
-                // Offline / empty fallback bar with manual refresh + saved downloads shortcut
+                // Offline / empty fallback bar with settings + saved downloads shortcuts
                 OfflineDownloadsShortcutBar(
                     downloadsCount = savedDownloads.size,
-                    isRefreshing = isRefreshing,
+                    hasUpdateBadge = hasAvailableUpdateBadge,
                     strings = strings,
-                    onRefresh = {
-                        viewModel.refreshMenuAndCheckUpdate(
-                            strings = strings,
-                            installedSigningSha256 = installedSigningSha256,
-                            installedLastUpdateTimeMs = installedLastUpdateTimeMs
-                        )
-                    },
+                    onOpenSettings = { showSettingsScreen = true },
                     onOpenDownloads = { showDownloadsScreen = true }
                 )
             }
@@ -270,6 +290,7 @@ fun MenuHubScreen(
                     )
                 val shouldShowUpdateBanner = remoteUpdate != null &&
                     !showDownloadsScreen &&
+                    !showSettingsScreen &&
                     (
                         remoteUpdate.shouldNotifyUser(
                             handledOrDismissedRelease = preferences.lastAcknowledgedRelease,
@@ -291,17 +312,8 @@ fun MenuHubScreen(
                         strings = strings,
                         onUpdateClick = {
                             if (signatureCompatible) {
-                                val launched = runCatching {
-                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(remoteUpdate.downloadUrl))
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    context.startActivity(intent)
-                                    true
-                                }.getOrDefault(false)
-                                viewModel.onAppUpdateDownloadAttempt(
-                                    releaseNumber = releaseNum,
-                                    launchedSuccessfully = launched,
-                                    strings = strings
-                                )
+                                isSearchExpanded = false
+                                showSettingsScreen = true
                             }
                         },
                         onDismissClick = {
@@ -310,7 +322,7 @@ fun MenuHubScreen(
                     )
                 }
                 // Non-blocking notice if BOT_TOKEN secret is not configured yet
-                if (!viewModel.mediaService.hasValidBotToken()) {
+                if (!showSettingsScreen && !viewModel.mediaService.hasValidBotToken()) {
                     Surface(
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         shape = RoundedCornerShape(14.dp),
@@ -338,7 +350,33 @@ fun MenuHubScreen(
                     }
                 }
 
-                if (showDownloadsScreen) {
+                if (showSettingsScreen) {
+                    SettingsScreenContent(
+                        state = appUpdatePanelState,
+                        installedSigningSha256 = installedSigningSha256,
+                        strings = strings,
+                        onCheckForUpdate = {
+                            viewModel.checkForAppUpdate(
+                                strings = strings,
+                                installedSigningSha256 = installedSigningSha256,
+                                installedLastUpdateTimeMs = installedLastUpdateTimeMs
+                            )
+                        },
+                        onDownloadUpdate = {
+                            viewModel.startApkUpdateDownload(strings)
+                        },
+                        onCancelDownload = {
+                            viewModel.cancelApkUpdateDownload()
+                        },
+                        onApplyUpdate = {
+                            viewModel.applyDownloadedAppUpdate(context)
+                        },
+                        onOpenInstallPermission = {
+                            viewModel.openInstallUnknownAppsPermission(context)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                } else if (showDownloadsScreen) {
                     InAppDownloadsContent(
                         downloads = savedDownloads,
                         mediaService = viewModel.mediaService,
@@ -696,9 +734,9 @@ private fun AppUpdateBannerCard(
 @Composable
 private fun OfflineDownloadsShortcutBar(
     downloadsCount: Int,
-    isRefreshing: Boolean,
+    hasUpdateBadge: Boolean,
     strings: AppStrings,
-    onRefresh: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenDownloads: () -> Unit
 ) {
     Surface(
@@ -714,24 +752,26 @@ private fun OfflineDownloadsShortcutBar(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 TextButton(
-                    onClick = onRefresh,
-                    enabled = !isRefreshing,
-                    modifier = Modifier.testTag("offline_refresh_menu_button")
+                    onClick = onOpenSettings,
+                    modifier = Modifier.testTag("offline_open_settings_button")
                 ) {
-                    if (isRefreshing) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp
-                        )
+                    if (hasUpdateBadge) {
+                        BadgedBox(badge = { Badge() }) {
+                            Icon(
+                                imageVector = Icons.Filled.Settings,
+                                contentDescription = strings.settingsTitle,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     } else {
                         Icon(
-                            imageVector = Icons.Filled.Refresh,
-                            contentDescription = strings.refreshMenu,
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = strings.settingsTitle,
                             modifier = Modifier.size(20.dp)
                         )
                     }
                     Spacer(Modifier.width(6.dp))
-                    Text(strings.refreshMenu)
+                    Text(strings.settingsTitle)
                 }
                 if (downloadsCount > 0) {
                     TextButton(
@@ -754,17 +794,17 @@ private fun OfflineDownloadsShortcutBar(
 }
 
 @Composable
-private fun CompactNavigationHeader(
+internal fun CompactNavigationHeader(
     data: BotData,
     currentPath: List<Int>,
     isSearchExpanded: Boolean,
     searchQuery: String,
     downloadsCount: Int,
-    isRefreshing: Boolean,
+    hasUpdateBadge: Boolean,
     strings: AppStrings,
     onBack: () -> Unit,
     onSelectPath: (List<Int>) -> Unit,
-    onRefresh: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenSearch: () -> Unit,
     onCloseSearch: () -> Unit,
@@ -901,19 +941,20 @@ private fun CompactNavigationHeader(
                         }
 
                         IconButton(
-                            onClick = onRefresh,
-                            enabled = !isRefreshing,
-                            modifier = Modifier.testTag("refresh_menu_button")
+                            onClick = onOpenSettings,
+                            modifier = Modifier.testTag("open_settings_button")
                         ) {
-                            if (isRefreshing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp
-                                )
+                            if (hasUpdateBadge) {
+                                BadgedBox(badge = { Badge() }) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Settings,
+                                        contentDescription = strings.settingsTitle
+                                    )
+                                }
                             } else {
                                 Icon(
-                                    imageVector = Icons.Filled.Refresh,
-                                    contentDescription = strings.refreshMenu
+                                    imageVector = Icons.Filled.Settings,
+                                    contentDescription = strings.settingsTitle
                                 )
                             }
                         }

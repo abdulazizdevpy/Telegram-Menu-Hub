@@ -1,11 +1,18 @@
 package com.example.ui
 
 import android.content.Context
+import android.content.pm.PackageInstaller
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.data.ApkInstallEvent
+import com.example.data.ApkInstallLaunchResult
+import com.example.data.ApkVerificationResult
 import com.example.data.AppPreferences
+import com.example.data.AppUpdateInfo
+import com.example.data.AppUpdateInstallEventBus
+import com.example.data.AppUpdateManager
 import com.example.data.BotData
 import com.example.data.BotPost
 import com.example.data.BotRepository
@@ -14,11 +21,13 @@ import com.example.data.DownloadedMediaItem
 import com.example.data.InAppDownloadRepository
 import com.example.data.PostType
 import com.example.data.PreferencesRepository
+import com.example.data.VerifiedApkInfo
 import com.example.media.DownloadResult
 import com.example.media.MediaResolutionResult
 import com.example.media.SharedAudioPlayerEngine
 import com.example.media.TelegramMediaService
 import com.google.firebase.firestore.FirebaseFirestoreException
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,11 +60,50 @@ data class SnackbarNotice(
     val id: Long = System.nanoTime()
 )
 
+enum class UpdateCheckStatus {
+    IDLE,
+    CHECKING,
+    UPDATE_AVAILABLE,
+    UP_TO_DATE,
+    NO_RELEASE_FOUND,
+    INVALID_URL,
+    SIGNATURE_MISMATCH,
+    ERROR
+}
+
+sealed interface ApkDownloadPhase {
+    data object Idle : ApkDownloadPhase
+    data class Downloading(val bytesRead: Long, val totalBytes: Long, val percent: Int) : ApkDownloadPhase
+    data object Verifying : ApkDownloadPhase
+    data class ReadyToInstall(val verifiedApk: VerifiedApkInfo) : ApkDownloadPhase
+    data object Cancelled : ApkDownloadPhase
+    data class Error(val message: String) : ApkDownloadPhase
+}
+
+sealed interface ApkInstallPhase {
+    data object Idle : ApkInstallPhase
+    data object AwaitingUnknownSourcesPermission : ApkInstallPhase
+    data object Preparing : ApkInstallPhase
+    data object AwaitingUserConfirmation : ApkInstallPhase
+    data class Success(val message: String) : ApkInstallPhase
+    data class Cancelled(val message: String) : ApkInstallPhase
+    data class Error(val message: String) : ApkInstallPhase
+}
+
+data class AppUpdatePanelState(
+    val checkStatus: UpdateCheckStatus = UpdateCheckStatus.IDLE,
+    val checkError: String? = null,
+    val latestRelease: AppUpdateInfo? = null,
+    val downloadPhase: ApkDownloadPhase = ApkDownloadPhase.Idle,
+    val installPhase: ApkInstallPhase = ApkInstallPhase.Idle
+)
+
 class MenuHubViewModel(
     private val repository: BotRepository,
     val mediaService: TelegramMediaService,
     private val preferencesRepository: PreferencesRepository,
-    private val downloadRepository: InAppDownloadRepository
+    private val downloadRepository: InAppDownloadRepository,
+    private val appUpdateManager: AppUpdateManager
 ) : ViewModel() {
 
     val preferences: StateFlow<AppPreferences> = preferencesRepository.preferencesFlow
@@ -117,6 +165,11 @@ class MenuHubViewModel(
     private val _updateDownloadStartedRelease = MutableStateFlow<Int?>(null)
     val updateDownloadStartedRelease: StateFlow<Int?> = _updateDownloadStartedRelease.asStateFlow()
 
+    private val _appUpdatePanelState = MutableStateFlow(AppUpdatePanelState())
+    val appUpdatePanelState: StateFlow<AppUpdatePanelState> = _appUpdatePanelState.asStateFlow()
+
+    private var apkUpdateDownloadJob: Job? = null
+
     private fun postSnackbar(message: String) {
         _snackbarMessage.value = SnackbarNotice(message = message)
     }
@@ -131,6 +184,49 @@ class MenuHubViewModel(
                         _navigationHistory.value = saved.historyStack
                     }
                 }
+        }
+
+        // Observe real Android PackageInstaller callbacks
+        viewModelScope.launch {
+            AppUpdateInstallEventBus.lastEvent.collect { event ->
+                when (event) {
+                    null -> Unit
+                    ApkInstallEvent.PendingUserAction -> {
+                        _appUpdatePanelState.update {
+                            it.copy(installPhase = ApkInstallPhase.AwaitingUserConfirmation)
+                        }
+                    }
+                    ApkInstallEvent.Success -> {
+                        val relNum = _appUpdatePanelState.value.latestRelease?.effectiveReleaseNumber ?: 0
+                        if (relNum > 0) {
+                            runCatching { preferencesRepository.setHandledUpdateRelease(relNum) }
+                        }
+                        _appUpdatePanelState.update {
+                            it.copy(
+                                checkStatus = UpdateCheckStatus.UP_TO_DATE,
+                                installPhase = ApkInstallPhase.Success(
+                                    "تم تثبيت التحديث بنجاح فوق النسخة السابقة مع الحفاظ على بياناتك."
+                                )
+                            )
+                        }
+                    }
+                    is ApkInstallEvent.Cancelled -> {
+                        _appUpdatePanelState.update {
+                            it.copy(
+                                installPhase = ApkInstallPhase.Cancelled(
+                                    "تم إلغاء التثبيت من قِبل المستخدم."
+                                )
+                            )
+                        }
+                    }
+                    is ApkInstallEvent.Failure -> {
+                        val readable = mapPackageInstallerError(event.statusCode, event.detail)
+                        _appUpdatePanelState.update {
+                            it.copy(installPhase = ApkInstallPhase.Error(readable))
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -264,6 +360,259 @@ class MenuHubViewModel(
             _updateDownloadFailedRelease.value = releaseNumber
             postSnackbar(strings.appUpdateDownloadFailed)
         }
+    }
+
+    fun syncSettingsWithCurrentBotUpdate(
+        remoteUpdate: AppUpdateInfo?,
+        installedSigningSha256: String?,
+        installedLastUpdateTimeMs: Long
+    ) {
+        val current = _appUpdatePanelState.value
+        if (current.checkStatus == UpdateCheckStatus.CHECKING) return
+        if (remoteUpdate == null) return
+        if (current.latestRelease == remoteUpdate && current.checkStatus != UpdateCheckStatus.IDLE) return
+
+        viewModelScope.launch {
+            evaluateRemoteUpdate(
+                remoteUpdate = remoteUpdate,
+                installedSigningSha256 = installedSigningSha256,
+                installedLastUpdateTimeMs = installedLastUpdateTimeMs
+            )
+        }
+    }
+
+    fun checkForAppUpdate(
+        strings: AppStrings,
+        installedSigningSha256: String?,
+        installedLastUpdateTimeMs: Long
+    ) {
+        if (_appUpdatePanelState.value.checkStatus == UpdateCheckStatus.CHECKING) return
+        viewModelScope.launch {
+            AppUpdateInstallEventBus.clear()
+            _appUpdatePanelState.update {
+                it.copy(
+                    checkStatus = UpdateCheckStatus.CHECKING,
+                    checkError = null,
+                    installPhase = ApkInstallPhase.Idle
+                )
+            }
+            val result = repository.refreshFromServer()
+            result.onSuccess { refreshed ->
+                val remoteUpdate = refreshed?.appUpdate
+                if (remoteUpdate == null) {
+                    _appUpdatePanelState.update {
+                        it.copy(
+                            checkStatus = UpdateCheckStatus.NO_RELEASE_FOUND,
+                            latestRelease = null,
+                            downloadPhase = ApkDownloadPhase.Idle
+                        )
+                    }
+                    return@onSuccess
+                }
+                evaluateRemoteUpdate(
+                    remoteUpdate = remoteUpdate,
+                    installedSigningSha256 = installedSigningSha256,
+                    installedLastUpdateTimeMs = installedLastUpdateTimeMs
+                )
+            }.onFailure { err ->
+                _appUpdatePanelState.update {
+                    it.copy(
+                        checkStatus = UpdateCheckStatus.ERROR,
+                        checkError = err.localizedMessage ?: strings.updateStatusCheckError
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun evaluateRemoteUpdate(
+        remoteUpdate: AppUpdateInfo,
+        installedSigningSha256: String?,
+        installedLastUpdateTimeMs: Long
+    ) {
+        if (!remoteUpdate.isValidRelease()) {
+            _appUpdatePanelState.update {
+                it.copy(
+                    checkStatus = UpdateCheckStatus.INVALID_URL,
+                    latestRelease = remoteUpdate,
+                    downloadPhase = ApkDownloadPhase.Idle
+                )
+            }
+            return
+        }
+        if (!remoteUpdate.isSignatureCompatible(installedSigningSha256)) {
+            _appUpdatePanelState.update {
+                it.copy(
+                    checkStatus = UpdateCheckStatus.SIGNATURE_MISMATCH,
+                    latestRelease = remoteUpdate,
+                    downloadPhase = ApkDownloadPhase.Idle
+                )
+            }
+            return
+        }
+
+        val isNewerThanInstalled = remoteUpdate.shouldNotifyUser(
+            handledOrDismissedRelease = 0,
+            installedLastUpdateTimeMs = installedLastUpdateTimeMs
+        )
+        val cachedVerified = appUpdateManager.findVerifiedCachedApk(remoteUpdate)
+
+        _appUpdatePanelState.update { prev ->
+            val preservedDownload = when {
+                prev.downloadPhase is ApkDownloadPhase.Downloading -> prev.downloadPhase
+                cachedVerified != null -> ApkDownloadPhase.ReadyToInstall(cachedVerified)
+                else -> ApkDownloadPhase.Idle
+            }
+            prev.copy(
+                checkStatus = if (isNewerThanInstalled) {
+                    UpdateCheckStatus.UPDATE_AVAILABLE
+                } else {
+                    UpdateCheckStatus.UP_TO_DATE
+                },
+                checkError = null,
+                latestRelease = remoteUpdate,
+                downloadPhase = preservedDownload
+            )
+        }
+    }
+
+    fun startApkUpdateDownload(strings: AppStrings) {
+        val release = _appUpdatePanelState.value.latestRelease ?: return
+        if (!release.isValidRelease()) {
+            _appUpdatePanelState.update {
+                it.copy(downloadPhase = ApkDownloadPhase.Error(strings.updateStatusInvalidUrl))
+            }
+            return
+        }
+        if (_appUpdatePanelState.value.downloadPhase is ApkDownloadPhase.Downloading) return
+
+        apkUpdateDownloadJob?.cancel()
+        AppUpdateInstallEventBus.clear()
+
+        apkUpdateDownloadJob = viewModelScope.launch {
+            _appUpdatePanelState.update {
+                it.copy(
+                    downloadPhase = ApkDownloadPhase.Downloading(bytesRead = 0L, totalBytes = -1L, percent = 0),
+                    installPhase = ApkInstallPhase.Idle
+                )
+            }
+
+            val downloadResult = appUpdateManager.downloadApk(
+                updateInfo = release,
+                onProgress = { bytesRead, totalBytes, percent ->
+                    _appUpdatePanelState.update { state ->
+                        if (state.downloadPhase is ApkDownloadPhase.Downloading) {
+                            state.copy(
+                                downloadPhase = ApkDownloadPhase.Downloading(
+                                    bytesRead = bytesRead,
+                                    totalBytes = totalBytes,
+                                    percent = percent
+                                )
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                }
+            )
+
+            downloadResult.onSuccess { apkFile ->
+                _appUpdatePanelState.update {
+                    it.copy(downloadPhase = ApkDownloadPhase.Verifying)
+                }
+                when (val verification = appUpdateManager.verifyDownloadedApk(apkFile, release)) {
+                    is ApkVerificationResult.Valid -> {
+                        _appUpdatePanelState.update {
+                            it.copy(downloadPhase = ApkDownloadPhase.ReadyToInstall(verification.info))
+                        }
+                    }
+                    is ApkVerificationResult.Invalid -> {
+                        runCatching { apkFile.delete() }
+                        _appUpdatePanelState.update {
+                            it.copy(downloadPhase = ApkDownloadPhase.Error(verification.reasonArabic))
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    _appUpdatePanelState.update {
+                        it.copy(downloadPhase = ApkDownloadPhase.Cancelled)
+                    }
+                } else {
+                    val detail = err.localizedMessage?.takeIf { it.isNotBlank() }
+                    _appUpdatePanelState.update {
+                        it.copy(
+                            downloadPhase = ApkDownloadPhase.Error(
+                                if (detail != null) "${strings.appUpdateDownloadFailed} ($detail)"
+                                else strings.appUpdateDownloadFailed
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelApkUpdateDownload() {
+        appUpdateManager.cancelActiveDownload()
+        apkUpdateDownloadJob?.cancel()
+        apkUpdateDownloadJob = null
+        _appUpdatePanelState.update {
+            it.copy(downloadPhase = ApkDownloadPhase.Cancelled)
+        }
+    }
+
+    fun applyDownloadedAppUpdate(activityContext: Context) {
+        val current = _appUpdatePanelState.value
+        val release = current.latestRelease ?: return
+        val ready = current.downloadPhase as? ApkDownloadPhase.ReadyToInstall ?: return
+        val apkFile = File(ready.verifiedApk.filePath)
+
+        viewModelScope.launch {
+            AppUpdateInstallEventBus.clear()
+            _appUpdatePanelState.update {
+                it.copy(installPhase = ApkInstallPhase.Preparing)
+            }
+            when (val launch = appUpdateManager.installVerifiedApk(apkFile, release)) {
+                ApkInstallLaunchResult.PermissionRequired -> {
+                    _appUpdatePanelState.update {
+                        it.copy(installPhase = ApkInstallPhase.AwaitingUnknownSourcesPermission)
+                    }
+                    appUpdateManager.openInstallUnknownAppsSettings(activityContext)
+                }
+                ApkInstallLaunchResult.SessionCommitted,
+                ApkInstallLaunchResult.FallbackIntentLaunched -> {
+                    _appUpdatePanelState.update {
+                        it.copy(installPhase = ApkInstallPhase.AwaitingUserConfirmation)
+                    }
+                }
+                is ApkInstallLaunchResult.Failed -> {
+                    _appUpdatePanelState.update {
+                        it.copy(installPhase = ApkInstallPhase.Error(launch.reasonArabic))
+                    }
+                }
+            }
+        }
+    }
+
+    fun openInstallUnknownAppsPermission(activityContext: Context) {
+        appUpdateManager.openInstallUnknownAppsSettings(activityContext)
+    }
+
+    private fun mapPackageInstallerError(statusCode: Int, detail: String): String = when (statusCode) {
+        PackageInstaller.STATUS_FAILURE_BLOCKED ->
+            "تم حظر التثبيت من إعدادات الحماية في الجهاز."
+        PackageInstaller.STATUS_FAILURE_CONFLICT ->
+            "يوجد تعارض مع النسخة المثبتة (قد يختلف التوقيع أو الحزمة)."
+        PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
+            "حزمة التحديث غير متوافقة مع هذا الجهاز."
+        PackageInstaller.STATUS_FAILURE_INVALID ->
+            "ملف التحديث غير صالح أو تالف."
+        PackageInstaller.STATUS_FAILURE_STORAGE ->
+            "مساحة التخزين غير كافية لتثبيت التحديث."
+        else ->
+            if (detail.isNotBlank()) "فشل التثبيت: $detail"
+            else "فشل تثبيت التحديث. يمكنك المحاولة مرة أخرى."
     }
 
     fun refreshMenuAndCheckUpdate(

@@ -15,6 +15,7 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.AP
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.AppUpdateManager
 import com.example.data.BotRepository
 import com.example.data.InAppDownloadRepository
 import com.example.data.PreferencesRepository
@@ -87,7 +88,8 @@ private fun TelegramMenuHubApp(
                             repository = BotRepository(firestore, app),
                             mediaService = TelegramMediaService(),
                             preferencesRepository = PreferencesRepository(app),
-                            downloadRepository = InAppDownloadRepository(app)
+                            downloadRepository = InAppDownloadRepository(app),
+                            appUpdateManager = AppUpdateManager(app)
                         )
                     }
                 }

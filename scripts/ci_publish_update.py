@@ -192,11 +192,14 @@ def read_firestore_latest_release_number(service_account_json: str, database_id:
         return 0
 
 
-def list_published_github_release_tags() -> List[str]:
+def list_published_github_release_tags(repo: str = "") -> List[str]:
     if not shutil.which("gh") or not os.environ.get("GH_TOKEN"):
         return []
+    cmd = ["gh", "release", "list", "--limit", "1000", "--json", "tagName,isDraft"]
+    if repo:
+        cmd.extend(["--repo", repo])
     res = subprocess.run(
-        ["gh", "release", "list", "--limit", "1000", "--json", "tagName,isDraft"],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -344,16 +347,58 @@ def send_telegram_admin_notification(
         return False
 
 
+def cmd_preflight(args: argparse.Namespace) -> int:
+    # 1. Validate FIREBASE_KEY_JSON before creating any GitHub Release
+    sa_raw = os.environ.get("FIREBASE_KEY_JSON", "").strip()
+    if not sa_raw:
+        print(
+            "::error::Missing GitHub Secret 'FIREBASE_KEY_JSON'. "
+            "Add your Firebase Service Account JSON (firebase_key.json) to GitHub Secrets before publishing."
+        )
+        return 1
+    sa = load_firebase_service_account(sa_raw)
+    print(f"Preflight OK: FIREBASE_KEY_JSON is valid for project '{sa.get('project_id', 'unknown')}'.")
+
+    # 2. Verify target release repository is PUBLIC so Android users can download APKs without GitHub login
+    target_repo = (args.repo or os.environ.get("GITHUB_REPOSITORY", "")).strip()
+    if target_repo and shutil.which("gh") and os.environ.get("GH_TOKEN"):
+        res = subprocess.run(
+            ["gh", "api", f"repos/{target_repo}", "--jq", ".private"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode == 0:
+            is_private = res.stdout.strip().lower() == "true"
+            if is_private:
+                print(
+                    f"::error::Target release repository '{target_repo}' is PRIVATE! "
+                    "GitHub returns HTTP 404 for unauthenticated APK downloads from private repositories, "
+                    "so Android users cannot download the update. "
+                    "Fix: Either (A) create a Public repo for APK releases only and set GitHub Secrets "
+                    "RELEASE_REPO + RELEASE_REPO_TOKEN, OR (B) make this repository Public."
+                )
+                return 1
+            print(f"Preflight OK: Target release repository '{target_repo}' is public and downloadable.")
+        else:
+            print(f"::warning::Could not check visibility of '{target_repo}' ({res.stderr.strip()}).")
+    return 0
+
+
 def cmd_next_release(args: argparse.Namespace) -> int:
-    published_tags = list_published_github_release_tags()
-    git_res = subprocess.run(
-        ["git", "tag", "--list", "v*"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=True,
-    )
-    git_tags = [line.strip() for line in git_res.stdout.splitlines() if line.strip()]
+    target_repo = (args.repo or "").strip()
+    published_tags = list_published_github_release_tags(repo=target_repo)
+    git_tags: List[str] = []
+    # Only mix local git tags when releasing to the same repository
+    if not target_repo or target_repo == os.environ.get("GITHUB_REPOSITORY", "").strip():
+        git_res = subprocess.run(
+            ["git", "tag", "--list", "v*"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        git_tags = [line.strip() for line in git_res.stdout.splitlines() if line.strip()]
     firestore_num = read_firestore_latest_release_number(
         os.environ.get("FIREBASE_KEY_JSON", ""),
         os.environ.get("FIRESTORE_DATABASE_ID", DEFAULT_FIRESTORE_DB_ID),
@@ -556,7 +601,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Telegram-Menu-Hub Independent Release CI/CD Helper")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_pre = sub.add_parser("preflight", help="Verify FIREBASE_KEY_JSON and public release repo before creating Release")
+    p_pre.add_argument("--repo", type=str, default="")
+    p_pre.set_defaults(func=cmd_preflight)
+
     p_next = sub.add_parser("next-release", help="Compute next independent GitHub Release number (v1, v2, ...)")
+    p_next.add_argument("--repo", type=str, default="")
     p_next.add_argument("--custom-notes", type=str, default="")
     p_next.add_argument("--github-output", type=str, default=os.environ.get("GITHUB_OUTPUT", ""))
     p_next.set_defaults(func=cmd_next_release)

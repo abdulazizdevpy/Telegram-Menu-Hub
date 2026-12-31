@@ -311,16 +311,51 @@ jobs:
         if: steps.mode.outputs.should_release == 'true'
         run: python3 -m pip install --quiet --upgrade firebase-admin
 
+      - name: Resolve target release repository & run preflight checks
+        if: steps.mode.outputs.should_release == 'true'
+        id: release_target
+        env:
+          RELEASE_REPO_SECRET: ${{ secrets.RELEASE_REPO }}
+          RELEASE_REPO_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          DEFAULT_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FIREBASE_KEY_JSON: ${{ secrets.FIREBASE_KEY_JSON }}
+        run: |
+          CLEAN_REPO="$(printf '%s' "$RELEASE_REPO_SECRET" | tr -d '\r\n' | xargs || true)"
+          CLEAN_PAT="$(printf '%s' "$RELEASE_REPO_TOKEN" | tr -d '\r\n' | xargs || true)"
+          if [ -n "$CLEAN_PAT" ]; then
+            echo "::add-mask::$CLEAN_PAT"
+          fi
+          if [ -n "$CLEAN_REPO" ]; then
+            if [ -z "$CLEAN_PAT" ]; then
+              echo "::error::RELEASE_REPO is set to '${CLEAN_REPO}' but RELEASE_REPO_TOKEN secret is missing."
+              exit 1
+            fi
+            TARGET_REPO="$CLEAN_REPO"
+            TARGET_IS_EXTERNAL="true"
+            export GH_TOKEN="$CLEAN_PAT"
+          else
+            TARGET_REPO="${GITHUB_REPOSITORY}"
+            TARGET_IS_EXTERNAL="false"
+            export GH_TOKEN="$DEFAULT_GH_TOKEN"
+          fi
+          echo "repo=${TARGET_REPO}" >> "$GITHUB_OUTPUT"
+          echo "is_external=${TARGET_IS_EXTERNAL}" >> "$GITHUB_OUTPUT"
+          echo "Target release repository: ${TARGET_REPO} (external=${TARGET_IS_EXTERNAL})"
+
+          python3 scripts/ci_publish_update.py preflight --repo "$TARGET_REPO"
+
       - name: Compute next independent GitHub Release number (v1, v2, ...)
         if: steps.mode.outputs.should_release == 'true'
         id: next_rel
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_REPO != '' && secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ steps.release_target.outputs.repo }}
           FIREBASE_KEY_JSON: ${{ secrets.FIREBASE_KEY_JSON }}
           FIRESTORE_DATABASE_ID: ${{ secrets.FIRESTORE_DATABASE_ID }}
           CUSTOM_NOTES: ${{ inputs.release_notes }}
         run: |
           python3 scripts/ci_publish_update.py next-release \
+            --repo "$TARGET_REPO" \
             --custom-notes "${CUSTOM_NOTES:-}" \
             --github-output "$GITHUB_OUTPUT"
 
@@ -328,19 +363,21 @@ jobs:
         if: steps.mode.outputs.should_release == 'true'
         id: release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_REPO != '' && secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ steps.release_target.outputs.repo }}
+          TARGET_IS_EXTERNAL: ${{ steps.release_target.outputs.is_external }}
           RELEASE_NUMBER: ${{ steps.next_rel.outputs.release_number }}
           RELEASE_TAG: ${{ steps.next_rel.outputs.release_tag }}
           RELEASE_TITLE: ${{ steps.next_rel.outputs.release_title }}
           RELEASE_NOTES: ${{ steps.next_rel.outputs.release_notes }}
           APK_NAME: ${{ steps.next_rel.outputs.apk_name }}
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "::error::GitHub Release '${RELEASE_TAG}' already exists. Refusing duplicate release."
+          if gh release view "$RELEASE_TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '${RELEASE_TAG}' already exists in '${TARGET_REPO}'. Refusing duplicate release."
             exit 1
           fi
 
-          if git rev-parse "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+          if [ "$TARGET_IS_EXTERNAL" != "true" ] && git rev-parse "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
             echo "::error::Git tag '${RELEASE_TAG}' already exists. Refusing to reuse tag."
             exit 1
           fi
@@ -355,19 +392,28 @@ jobs:
 
           printf '%s\n' "${RELEASE_NOTES}" > release_notes.txt
 
-          gh release create "$RELEASE_TAG" "$APK_PATH" \
-            --target "${GITHUB_SHA}" \
-            --title "${RELEASE_TITLE}" \
-            --notes-file release_notes.txt
+          if [ "$TARGET_IS_EXTERNAL" = "true" ]; then
+            gh release create "$RELEASE_TAG" "$APK_PATH" \
+              --repo "$TARGET_REPO" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release_notes.txt
+          else
+            gh release create "$RELEASE_TAG" "$APK_PATH" \
+              --repo "$TARGET_REPO" \
+              --target "${GITHUB_SHA}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release_notes.txt
+          fi
 
           # Verify asset upload completed and extract direct APK download URL
-          ASSET_INFO="$(gh release view "$RELEASE_TAG" --json url,publishedAt,assets)"
-          python3 - << 'PYEOF' "$ASSET_INFO" "$APK_NAME" "$RELEASE_TAG"
+          ASSET_INFO="$(gh release view "$RELEASE_TAG" --repo "$TARGET_REPO" --json url,publishedAt,assets)"
+          python3 - << 'PYEOF' "$ASSET_INFO" "$APK_NAME" "$RELEASE_TAG" "$TARGET_REPO"
           import json, os, sys
 
           data = json.loads(sys.argv[1])
           apk_name = sys.argv[2]
           tag = sys.argv[3]
+          target_repo = sys.argv[4]
           assets = data.get("assets") or []
           matched = next((a for a in assets if a.get("name") == apk_name), None)
           if not matched:
@@ -379,8 +425,7 @@ jobs:
               sys.exit(1)
           apk_url = (matched.get("url") or "").strip()
           if not apk_url.startswith("https://github.com/") or "/releases/download/" not in apk_url:
-              repo = os.environ["GITHUB_REPOSITORY"]
-              apk_url = f"https://github.com/{repo}/releases/download/{tag}/{apk_name}"
+              apk_url = f"https://github.com/{target_repo}/releases/download/{tag}/{apk_name}"
           release_url = (data.get("url") or "").strip()
           published_at = (data.get("publishedAt") or "").strip()
 
